@@ -4,7 +4,7 @@ Complete implementation of monocular depth estimation with camera intrinsics int
 
 ## Overview
 
-This project implements camera-aware neural networks for monocular depth estimation using the **SUN RGB-D dataset** (10,335 images). The system includes state-of-the-art loss functions based on 2024-2025 research, comprehensive TensorBoard monitoring, and optimized configurations for both production GPUs and Mac M4 Pro.
+This project implements camera-aware neural networks for monocular depth estimation using the **SUN RGB-D dataset** (10,335 images). The system includes state-of-the-art loss functions based on 2024-2025 research, comprehensive TensorBoard monitoring, and optimized configurations for both GPUs and Mac M4 Pro.
 
 ### Key Features
 
@@ -15,7 +15,7 @@ This project implements camera-aware neural networks for monocular depth estimat
 - #### **State-of-the-Art TensorBoard Integration** (
 - #### **Camera Intrinsics Integration** (Full 3×3 matrix support)
 - #### **Mac M4 Pro Optimized** (MPS backend, 24GB unified memory)
-- #### **Production GPU Optimized** (CUDA backend, batch size 32)
+- #### **  GPU Optimized** (CUDA backend, batch size 32)
 
 ### Stack 
 
@@ -93,14 +93,14 @@ pip install "protobuf<4" --force-reinstall
 4. Starts training with MPS backend
 5. Optional live log monitor
 
-### **Production GPU (NVIDIA)**
+### **  GPU (NVIDIA)**
 
 ```bash
 # Fix TensorBoard first
 pip install "protobuf<4" --force-reinstall
 
 # Start training
-./scripts/quick_train_production.sh
+./scripts/quick_train_ .sh
 ```
 
 ### **Manual Setup**
@@ -436,9 +436,9 @@ tensorboard --logdir=./runs --port=6006
 ./scripts/quick_train_m4pro.sh
 ```
 
-### Production GPU Configuration
+###   GPU Configuration
 
-**File**: `configs/train_config_production.yaml`
+**File**: `configs/train_config_ .yaml`
 
 **Specs**:
 - Device: CUDA
@@ -450,7 +450,7 @@ tensorboard --logdir=./runs --port=6006
 
 **Usage**:
 ```bash
-./scripts/quick_train_production.sh
+./scripts/quick_train_ .sh
 ```
 
 ---
@@ -601,7 +601,7 @@ Compare multiple training runs by hyperparameters:
 | Script | Purpose |
 |--------|---------|
 | `quick_train_m4pro.sh` | One-click Mac M4 Pro training |
-| `quick_train_production.sh` | One-click production GPU training |
+| `quick_train_ .sh` | One-click   GPU training |
 | `train_with_monitoring.sh` | Flexible orchestration (any config) |
 
 ### Monitoring Scripts
@@ -721,18 +721,18 @@ Camera Matrix/
 │   │   └── sunrgbd_loader.h # Dataset loader with camera intrinsics
 │   ├── training/
 │   │   ├── tensorboard_trainer.h  # TensorBoard integration
-│   │   └── production_trainer.h   # Production training
+│   │   └──  _trainer.h   #   training
 │   ├── evaluation/
 │   │   └── depth_metrics.h  # Validation metrics
 │   └── visualization/
 │       └── depth_viz.h      # Depth visualization utilities
 ├── configs/
 │   ├── train_config_m4pro.yaml      # Mac M4 Pro config
-│   ├── train_config_production.yaml # Production GPU config
+│   ├── train_config_ .yaml #   GPU config
 │   └── train_config.yaml            # Standard config
 ├── scripts/
 │   ├── quick_train_m4pro.sh         # One-click Mac training
-│   ├── quick_train_production.sh    # One-click production training
+│   ├── quick_train_ .sh    # One-click   training
 │   ├── start_tensorboard.sh         # TensorBoard launcher
 │   ├── watch_training.sh            # Log monitor
 │   ├── launch_tensorboard.py        # Python TB launcher
@@ -808,8 +808,8 @@ pip install "protobuf<4" --force-reinstall
 # Start training (Mac M4 Pro)
 ./scripts/quick_train_m4pro.sh
 
-# Start training (Production)
-./scripts/quick_train_production.sh
+# Start training ( )
+./scripts/quick_train_ .sh
 
 # Start TensorBoard only
 tensorboard --logdir=./runs --port=6006
