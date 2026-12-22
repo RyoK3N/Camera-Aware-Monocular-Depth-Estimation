@@ -4,15 +4,15 @@ Complete implementation of monocular depth estimation with camera intrinsics int
 
 ## Overview
 
-This project implements camera-aware neural networks for monocular depth estimation using the **SUN RGB-D dataset** (10,335 images). The system includes state-of-the-art loss functions based on 2024-2025 research, comprehensive TensorBoard monitoring, and optimized configurations for both GPUs and Mac M4 Pro.
+This project implements camera-aware neural networks for monocular depth estimation using the **SUN RGB-D dataset** (10,335 images). I compare a plain U-Net against networks that receive the camera intrinsics through FiLM layers, per-pixel ray directions and a camera-conditioned spatial transformer. The repository contains the data pipeline, the losses, a trainer for every model family (`bench`), camera-awareness diagnostics and TensorBoard monitoring.
 
 ### Key Features
 
-- #### **Reprojection Error Loss** (NEW - Based on 2024-2025 research)
+- #### **Back-Projected Point Loss** (3D distance between predicted and ground-truth points, uses the intrinsics)
 - #### **Scale-Invariant Loss** (Eigen et al., NeurIPS 2014)
-- #### **Gradient Matching Loss** (MiDaS, Ranftl et al., 2020)
-- #### **Edge-Aware Smoothness** (Monodepth, Godard et al., 2017)
-- #### **State-of-the-Art TensorBoard Integration** (
+- #### **Gradient Matching Loss** (MiDaS, Ranftl et al., TPAMI 2022)
+- #### **Edge-Aware Smoothness** (Monodepth, Godard et al., CVPR 2017)
+- #### **TensorBoard Integration** (scalars, images, histograms, hyperparameters)
 - #### **Camera Intrinsics Integration** (Full 3×3 matrix support)
 - #### **Mac M4 Pro Optimized** (MPS backend, 24GB unified memory)
 - #### **  GPU Optimized** (CUDA backend, batch size 32)
@@ -77,7 +77,8 @@ Our enhanced TensorBoard integration provides **research-grade visualizations** 
 ### **Mac M4 Pro (One Command)**
 
 ```bash
-cd "/root/repo_dir"
+git clone https://github.com/RyoK3N/Camera-Aware-Monocular-Depth-Estimation.git
+cd Camera-Aware-Monocular-Depth-Estimation
 
 # Fix TensorBoard protobuf issue (first time only)
 pip install "protobuf<4" --force-reinstall
@@ -199,7 +200,6 @@ The script provides three download methods:
 - Manual setup (creates directory structure)
 
 #### 2. Validate Dataset
-=======
 ### 5. Download & Validate Dataset
 
 ```bash
@@ -292,11 +292,25 @@ Edit `configs/data_config.yaml` to customize:
 
 ## Testing
 
-Run unit tests:
+Run the tests from the repository root:
 ```bash
-./build/test_ray_directions
-./build/test_data_loader
+./build/test_models                               # layers, models, losses, gradient flow (12 tests)
+./build/test_dataloader                           # loads samples from ./data/sunrgbd
+./build/test_tensorboard_logger ./runs/logger_test  # logger round trip, needs python with torch + tensorboard
 ```
+
+## Training and Evaluating All Models
+
+`bench` trains and evaluates every architecture on CPU, CUDA or MPS with the official SUN RGB-D split:
+
+```bash
+./build/bench --model intrinsics --features 32 --epochs 16 --device mps \
+    --train_manifest data/manifests/sunrgbd_split.json \
+    --eval "sun=data/manifests/sunrgbd_split.json:test" \
+    --out results/intrinsics
+```
+
+`--model` is one of `baseline`, `intrinsics`, `intrinsics_att`, `geometry_light`, `geometry`, `geometry_nopcl`. The run writes `train_log.csv`, `model.pt` and `results.json` (overall and per-sensor metrics plus the camera diagnostics) to the output directory. On Apple Silicon I set `PYTORCH_ENABLE_MPS_FALLBACK=1`.
 
 ## Results
 
@@ -307,8 +321,8 @@ Results will be saved in the `results/` directory:
 
 ## Documentation
 
-- **Sprint Plan**: See `documents/sprint_plan.md` for detailed weekly tasks
-- **Algorithms & Theory**: See `documents/algorithms_and_theory.md` for mathematical formulations
+- **Algorithms & Theory**: `documents/algorithms_and_theory.md` describes every implemented algorithm, its theory and its source publication
+- **TensorBoard Guide**: `documents/tensorboard_complete_guide.md` describes the logging pipeline, the logged tags and how I verified them
 
 ## Contributing
 
@@ -324,11 +338,11 @@ This is a research project. For questions or suggestions, please open an issue.
   - Berkeley B3DO (indoor scenes)
   - SUN3D (indoor scenes)
 - **Sensors**: 4 types
-  - Kinect v1 (3,389 images)
-  - Kinect v2 (3,389 images)
-  - Intel RealSense (1,574 images)
-  - Asus Xtion (1,983 images)
-- **Resolution**: Varies by sensor (typically 640×480)
+  - Kinect v1 (2,003 images, 561×427)
+  - Kinect v2 (3,784 images, 730×530)
+  - Intel RealSense (1,159 images, 681×531)
+  - Asus Xtion (3,389 images, 591×441)
+- **Resolution**: Varies by sensor, as listed above
 - **Official Split**: 5,285 train / 5,050 test
 - **License**: Free for research use
 
@@ -378,12 +392,11 @@ This project is for research purposes only.
 
 ## Acknowledgments
 
-- ScanNet dataset creators for providing the dataset
+- The SUN RGB-D authors for providing the dataset
 - PyTorch team for LibTorch C++ frontend
 - Eigen and OpenCV communities
 
 ---
-=======
 ---
 
 ## TensorBoard Setup (IMPORTANT)
@@ -424,12 +437,9 @@ tensorboard --logdir=./runs --port=6006
 **File**: `configs/train_config_m4pro.yaml`
 
 **Specs**:
-- Device: MPS (Metal Performance Shaders)
 - Batch size: 16
 - Image size: 240×320
-- Memory: ~12-16 GB unified memory
-- Workers: 8
-- Expected: ~5-8 min/epoch, ~8-13 hours total (100 epochs)
+- Device: the `train` executable runs this config on CPU (about 3 images/s measured); `bench --device mps` uses the Apple GPU (about 8 min/epoch at 64 features, see Performance Benchmarks)
 
 **Usage**:
 ```bash
@@ -469,19 +479,16 @@ Total Loss = 1.0 * L_si + 0.1 * L_grad + 0.001 * L_smooth + 0.01 * L_reproj
 
 ### 2. Gradient Matching Loss (L_grad)
 - **Purpose**: Preserves edge sharpness and structure
-- **Reference**: MiDaS, Ranftl et al., CVPR 2020
+- **Reference**: MiDaS, Ranftl et al., TPAMI 2022
 
 ### 3. Edge-Aware Smoothness (L_smooth)
 - **Purpose**: Smooth predictions while respecting edges
 - **Reference**: Monodepth, Godard et al., CVPR 2017
 
-### 4. Reprojection Error (L_reproj) **[NEW]**
-- **Purpose**: Geometric consistency using camera intrinsics
-- **Method**: Back-projects depth to 3D using K matrix, computes 3D point error
-- **References**:
-  - UniDepth (CVPR 2024)
-  - Long-term Reprojection Loss (2024)
-  - Self-supervised Depth from Unknown Cameras (2025)
+### 4. Back-Projected Point Loss (L_reproj)
+- **Purpose**: Supervise depth in 3D using the camera intrinsics
+- **Method**: Back-projects prediction and ground truth with K and averages the Euclidean distance between corresponding points. This equals an L1 depth loss weighted by the ray length of each pixel.
+- **Related work**: Yin et al., "Enforcing Geometric Constraints of Virtual Normal for Depth Prediction", ICCV 2019
 
 ---
 
@@ -753,34 +760,32 @@ Camera Matrix/
 
 ### Papers Implemented
 
-1. **Eigen et al.** (2014): "Depth Map Prediction from a Single Image", NeurIPS
-2. **Godard et al.** (2017): "Unsupervised Monocular Depth Estimation", CVPR
-3. **Godard et al.** (2019): "Digging Into Self-Supervised Depth Estimation", ICCV
-4. **Ranftl et al.** (2020): "MiDaS: Towards Robust Monocular Depth Estimation", CVPR
-5. **Piccinelli et al.** (2024): "UniDepth: Universal Monocular Metric Depth", CVPR
-6. **Long-term Reprojection Loss** (2024): Self-supervised depth with reprojection
-7. **Self-supervised from Unknown Cameras** (2025): Depth with intrinsics estimation
+1. **Eigen et al.** (2014): "Depth Map Prediction from a Single Image using a Multi-Scale Deep Network", NeurIPS
+2. **Godard et al.** (2017): "Unsupervised Monocular Depth Estimation with Left-Right Consistency", CVPR
+3. **Ranftl et al.** (2022): "Towards Robust Monocular Depth Estimation: Mixing Datasets for Zero-shot Cross-dataset Transfer", TPAMI
+4. **Perez et al.** (2018): "FiLM: Visual Reasoning with a General Conditioning Layer", AAAI
+5. **Woo et al.** (2018): "CBAM: Convolutional Block Attention Module", ECCV
+6. **Jaderberg et al.** (2015): "Spatial Transformer Networks", NeurIPS
+7. **Ronneberger et al.** (2015): "U-Net: Convolutional Networks for Biomedical Image Segmentation", MICCAI
+
+The full reference list is in `documents/algorithms_and_theory.md`.
 
 ---
 
 ## Performance Benchmarks
 
-### Hardware Comparison
+Throughput I measured on a Mac M4 Pro with the MPS backend, batch size 16, input 240×320, training (forward and backward):
 
-| Hardware | Batch | Throughput | Epoch Time | Memory |
-|----------|-------|------------|------------|--------|
-| Mac M4 Pro 24GB | 16 | 25-30 samples/s | 5-8 min | 12-16 GB |
-| NVIDIA A100 40GB | 32 | 80-100 samples/s | 2-3 min | 30-35 GB |
-| RTX 4090 24GB | 16 | 50-70 samples/s | 4-5 min | 18-22 GB |
-| RTX 3090 24GB | 16 | 40-60 samples/s | 5-6 min | 18-22 GB |
+| Model | Width | Parameters | Throughput | Time per epoch (5,285 images) |
+|-------|-------|------------|------------|-------------------------------|
+| Baseline U-Net | 64 | 31.0 M | 11 images/s | about 8 min |
+| Intrinsics U-Net | 64 | 32.9 M | 11 images/s | about 8 min |
+| Geometry-aware (full) | 64 | 129.1 M | 8 images/s | about 11 min |
+| Baseline U-Net | 32 | 7.8 M | 36 images/s | about 2.4 min |
+| Geometry-aware (light) | 32 | 9.0 M | 28 images/s | about 3.1 min |
+| Geometry-aware (full) | 32 | 33.5 M | 25 images/s | about 3.5 min |
 
-### Expected Results (After 100 epochs)
-
-| Metric | Target | Excellent |
-|--------|--------|-----------|
-| abs_rel | < 0.20 | < 0.15 |
-| rmse | < 0.60 | < 0.50 |
-| δ<1.25 | > 0.75 | > 0.85 |
+The `train` executable does not use MPS and ran at about 3 images/s on the CPU of the same machine.
 
 ---
 
