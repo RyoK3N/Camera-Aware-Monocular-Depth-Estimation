@@ -1,6 +1,7 @@
 #ifndef TENSORBOARD_LOGGER_V2_H
 #define TENSORBOARD_LOGGER_V2_H
 
+#include <algorithm>
 #include <csignal>
 #include <cstdlib>
 #include <torch/torch.h>
@@ -112,7 +113,11 @@ public:
 
         // Save tensor temporarily and use path-based method
         // This is more reliable than sending raw data
-        std::string temp_path = log_dir_ + "/temp_" + tag + "_" + std::to_string(step) + ".png";
+        // Tags are hierarchical ("predictions/sample_0"); a '/' in the file name
+        // would point into a directory that does not exist and the image would be lost.
+        std::string safe_tag = tag;
+        std::replace(safe_tag.begin(), safe_tag.end(), '/', '_');
+        std::string temp_path = log_dir_ + "/temp_" + safe_tag + "_" + std::to_string(step) + ".png";
 
         // Save tensor as image
         saveTensorAsImage(img_tensor, temp_path);
@@ -366,8 +371,9 @@ private:
 
         cv::Mat img;
         if (img_cpu.dim() == 3) {
-            // (C, H, W) -> (H, W, C)
-            img_cpu = img_cpu.permute({1, 2, 0});
+            // (C, H, W) -> (H, W, C); contiguous() is required because the raw
+            // data pointer is handed to OpenCV below and permute() only changes strides
+            img_cpu = img_cpu.permute({1, 2, 0}).contiguous().to(torch::kFloat32);
 
             int H = img_cpu.size(0);
             int W = img_cpu.size(1);

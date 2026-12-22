@@ -225,6 +225,17 @@ if(BUILD_TESTS)
         Eigen3::Eigen
     )
     set_property(TARGET test_models PROPERTY CXX_STANDARD 17)
+
+    # TensorBoard logger round trip (C++ -> pipe -> Python writer -> event file)
+    add_executable(test_tensorboard_logger
+        tests/test_tensorboard_logger.cpp
+    )
+    target_link_libraries(test_tensorboard_logger
+        ${TORCH_LIBRARIES}
+        ${OpenCV_LIBS}
+        nlohmann_json::nlohmann_json
+    )
+    set_property(TARGET test_tensorboard_logger PROPERTY CXX_STANDARD 17)
 endif()
 
 # Installation
