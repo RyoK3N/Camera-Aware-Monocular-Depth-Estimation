@@ -77,7 +77,7 @@ Our enhanced TensorBoard integration provides **research-grade visualizations** 
 ### **Mac M4 Pro (One Command)**
 
 ```bash
-cd "/Users/r/Desktop/Synexian/ML Research Ideas and Topics/Camera Matrix"
+cd "/root/repo_dir"
 
 # Fix TensorBoard protobuf issue (first time only)
 pip install "protobuf<4" --force-reinstall
