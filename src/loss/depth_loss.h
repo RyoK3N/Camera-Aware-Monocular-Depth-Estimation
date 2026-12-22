@@ -98,6 +98,44 @@ public:
 
         torch::Tensor total_loss = torch::zeros(1, pred_depth.options());
 
+        // Masked path: invalid GT pixels (sensor holes, out-of-range) must not
+        // contribute. Without this, log(clamp(0)) = log(1e-6) creates huge fake
+        // gradients at every hole boundary and dominates the term.
+        if (valid_mask.has_value()) {
+            auto m = valid_mask.value().to(pred_depth.dtype());
+            for (int scale = 0; scale < num_scales_; ++scale) {
+                auto pred_scale = pred_depth;
+                auto gt_scale = gt_depth;
+                auto m_scale = m;
+                if (scale > 0) {
+                    int factor = std::pow(2, scale);
+                    auto opts = torch::nn::functional::AvgPool2dFuncOptions(factor).stride(factor);
+                    m_scale = torch::nn::functional::avg_pool2d(m, opts);
+                    auto denom = torch::clamp_min(m_scale, 1e-6);
+                    // Masked average: only valid pixels enter the pooled depth
+                    pred_scale = torch::nn::functional::avg_pool2d(pred_depth * m, opts) / denom;
+                    gt_scale = torch::nn::functional::avg_pool2d(gt_depth * m, opts) / denom;
+                    m_scale = (m_scale > 0.5).to(pred_depth.dtype());
+                }
+                auto diff = (torch::log(torch::clamp(pred_scale, eps_, 1000.0f)) -
+                             torch::log(torch::clamp(gt_scale, eps_, 1000.0f))) * m_scale;
+                using torch::indexing::Slice;
+                using torch::indexing::None;
+                auto mx = m_scale.index({Slice(), Slice(), Slice(), Slice(1, None)}) *
+                          m_scale.index({Slice(), Slice(), Slice(), Slice(0, -1)});
+                auto my = m_scale.index({Slice(), Slice(), Slice(1, None), Slice()}) *
+                          m_scale.index({Slice(), Slice(), Slice(0, -1), Slice()});
+                auto gx = torch::abs(diff.index({Slice(), Slice(), Slice(), Slice(1, None)}) -
+                                     diff.index({Slice(), Slice(), Slice(), Slice(0, -1)})) * mx;
+                auto gy = torch::abs(diff.index({Slice(), Slice(), Slice(1, None), Slice()}) -
+                                     diff.index({Slice(), Slice(), Slice(0, -1), Slice()})) * my;
+                total_loss = total_loss + gx.sum() / torch::clamp_min(mx.sum(), 1.0) +
+                                          gy.sum() / torch::clamp_min(my.sum(), 1.0);
+            }
+            return total_loss / num_scales_;
+        }
+
+        // Unmasked path (original behaviour, used when no mask is supplied)
         for (int scale = 0; scale < num_scales_; ++scale) {
             // Downsample if not at original scale
             auto pred_scale = pred_depth;

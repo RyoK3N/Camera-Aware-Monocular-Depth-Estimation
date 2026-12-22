@@ -121,6 +121,15 @@ public:
     void setTargetDimensions(int height, int width);
 
     /**
+     * @brief Toggle SUN RGB-D depth decoding.
+     *
+     * SUN RGB-D stores depth PNGs bit-rotated: metres = ((v >> 3) | (v << 13)) / 1000.
+     * true (default) decodes correctly; false reproduces the old behaviour (v / 1000),
+     * which over-reports depth by ~8x. Kept only for A/B comparison.
+     */
+    void setSunDepthDecoding(bool enabled) { decode_sun_depth_ = enabled; }
+
+    /**
      * @brief Filter by sensor type
      *
      * @param sensor_types Vector of sensor types to include (kv1, kv2, realsense, xtion)
@@ -160,6 +169,7 @@ private:
     int target_width_;
 
     std::mt19937 rng_;
+    bool decode_sun_depth_ = true;
 
     /**
      * @brief Load manifest and build sample paths

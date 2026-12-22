@@ -69,6 +69,13 @@ if(NOT cxxopts_FOUND)
     FetchContent_MakeAvailable(cxxopts)
 endif()
 
+# yaml-cpp exports yaml-cpp::yaml-cpp from 0.8 on; older builds export yaml-cpp
+if(TARGET yaml-cpp::yaml-cpp)
+    set(YAML_CPP_TARGET yaml-cpp::yaml-cpp)
+else()
+    set(YAML_CPP_TARGET yaml-cpp)
+endif()
+
 # Include directories
 include_directories(
     ${CMAKE_SOURCE_DIR}/src
@@ -149,7 +156,8 @@ if(BUILD_TRAINING)
         Eigen3::Eigen
         ${OpenCV_LIBS}
         nlohmann_json::nlohmann_json
-        /opt/homebrew/lib/libyaml-cpp.dylib
+        ${YAML_CPP_TARGET}
+        cxxopts::cxxopts
     )
     target_include_directories(train PRIVATE
         ${CMAKE_SOURCE_DIR}
@@ -170,13 +178,27 @@ if(BUILD_EVALUATION)
         data_loader_lib
         Eigen3::Eigen
         ${OpenCV_LIBS}
-        yaml-cpp
-        cxxopts
+        ${YAML_CPP_TARGET}
+        cxxopts::cxxopts
     )
     set_property(TARGET evaluate PROPERTY CXX_STANDARD 17)
 
     message(STATUS "Building evaluation executable")
 endif()
+
+# Benchmark trainer/evaluator: every model family, CPU / CUDA / MPS
+add_executable(bench
+    src/training/bench_main.cpp
+)
+target_link_libraries(bench
+    ${TORCH_LIBRARIES}
+    data_loader_lib
+    Eigen3::Eigen
+    ${OpenCV_LIBS}
+    nlohmann_json::nlohmann_json
+    cxxopts::cxxopts
+)
+set_property(TARGET bench PROPERTY CXX_STANDARD 17)
 
 # Test executables
 option(BUILD_TESTS "Build test executables" ON)
@@ -206,7 +228,7 @@ if(BUILD_TESTS)
 endif()
 
 # Installation
-install(TARGETS validate_sunrgbd preprocess_rays train
+install(TARGETS validate_sunrgbd preprocess_rays train bench
     RUNTIME DESTINATION bin
 )
 

@@ -22,8 +22,9 @@ SunRGBDLoader::SunRGBDLoader(
     target_width_(640),
     rng_(42)
 {
-    // Default: allow all sensor types
-    allowed_sensors_ = {"kv1", "kv2", "realsense", "xtion"};
+    // Default: allow all sensor types (empty list = no filtering, so manifests of
+    // other datasets converted to the SUN RGB-D layout load as well)
+    allowed_sensors_ = {};
 
     loadManifest();
 
@@ -53,7 +54,15 @@ void SunRGBDLoader::loadManifest() {
         std::string sensor_type = image_info["sensor_type"];
 
         // Filter by allowed sensor types
-        if (std::find(allowed_sensors_.begin(), allowed_sensors_.end(), sensor_type) == allowed_sensors_.end()) {
+        if (!allowed_sensors_.empty() &&
+            std::find(allowed_sensors_.begin(), allowed_sensors_.end(), sensor_type) == allowed_sensors_.end()) {
+            continue;
+        }
+
+        // Filter by split. Previously the split argument was ignored, so "train" and
+        // "test" loaders returned the same images. Manifests without a "split" field
+        // keep the old behaviour (everything).
+        if (image_info.contains("split") && image_info["split"].get<std::string>() != split_) {
             continue;
         }
 
@@ -240,6 +249,15 @@ torch::Tensor SunRGBDLoader::loadDepth(const std::string& path) {
 
     // Convert to float (SUN RGB-D depth format varies by sensor)
     if (depth.type() == CV_16UC1) {
+        if (decode_sun_depth_) {
+            // SUN RGB-D toolbox (read3dPoints.m): depth = bitor(bitshift(v,-3), bitshift(v,13))
+            for (int r = 0; r < depth.rows; ++r) {
+                auto* row = depth.ptr<uint16_t>(r);
+                for (int c = 0; c < depth.cols; ++c) {
+                    row[c] = static_cast<uint16_t>((row[c] >> 3) | (row[c] << 13));
+                }
+            }
+        }
         depth.convertTo(depth, CV_32F, 1.0 / 1000.0); // Convert to meters
     } else if (depth.type() == CV_32FC1) {
         // Already in float format

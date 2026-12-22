@@ -57,3 +57,8 @@ CTestTestfile.cmake
 *.log
 tmp/
 temp/
+
+# Validation harness: downloads, converted eval sets, env-specific outputs
+data/_downloads/
+data/external/
+results/

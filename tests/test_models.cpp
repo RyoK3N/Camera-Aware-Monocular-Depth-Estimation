@@ -375,7 +375,7 @@ TestResult testScaleInvariantLoss() {
         auto loss_val = loss.forward(pred, gt);
 
         // Check scalar output
-        if (loss_val.dim() != 1 || loss_val.size(0) != 1) {
+        if (loss_val.numel() != 1) {
             result.message = "Loss should be scalar";
             return result;
         }
@@ -420,7 +420,7 @@ TestResult testGradientMatchingLoss() {
 
         auto loss_val = loss.forward(pred, gt);
 
-        if (loss_val.dim() != 1 || loss_val.item<float>() < 0.0f) {
+        if (loss_val.numel() != 1 || loss_val.item<float>() < 0.0f) {
             result.message = "Invalid loss value";
             return result;
         }
@@ -450,7 +450,7 @@ TestResult testSmoothnessLoss() {
 
         auto loss_val = loss.forward(depth, image);
 
-        if (loss_val.dim() != 1 || loss_val.item<float>() < 0.0f) {
+        if (loss_val.numel() != 1 || loss_val.item<float>() < 0.0f) {
             result.message = "Invalid loss value";
             return result;
         }
@@ -481,7 +481,7 @@ TestResult testCombinedDepthLoss() {
 
         auto loss_val = loss.forward(pred, gt, image);
 
-        if (loss_val.dim() != 1 || loss_val.item<float>() < 0.0f) {
+        if (loss_val.numel() != 1 || loss_val.item<float>() < 0.0f) {
             result.message = "Invalid loss value";
             return result;
         }

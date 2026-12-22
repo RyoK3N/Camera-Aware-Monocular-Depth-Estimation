@@ -1,6 +1,8 @@
 #ifndef TENSORBOARD_LOGGER_V2_H
 #define TENSORBOARD_LOGGER_V2_H
 
+#include <csignal>
+#include <cstdlib>
 #include <torch/torch.h>
 #include <string>
 #include <memory>
@@ -241,8 +243,17 @@ private:
      * @brief Start the Python TensorBoard writer service
      */
     void startWriterService() {
-        // Find python executable (prefer conda environment)
+        // Find the Python interpreter: CAMERA_DEPTH_PYTHON overrides, otherwise the
+        // first of python / python3 that is on PATH (macOS ships only python3).
         std::string python_cmd = "python";
+        if (const char* py = std::getenv("CAMERA_DEPTH_PYTHON")) {
+            python_cmd = py;
+        } else if (std::system("command -v python > /dev/null 2>&1") != 0) {
+            python_cmd = "python3";
+        }
+
+        // A writer that exits early must not take the trainer down with SIGPIPE
+        std::signal(SIGPIPE, SIG_IGN);
 
         // Try multiple methods to find the script
         fs::path script_path;
@@ -268,7 +279,6 @@ private:
         // Method 4: Common installation paths
         if (!fs::exists(script_path)) {
             std::vector<std::string> search_paths = {
-                "/Users/r/Desktop/Synexian/ML Research Ideas and Topics/Camera Matrix/scripts/tensorboard_writer.py",
                 "./scripts/tensorboard_writer.py",
                 "../scripts/tensorboard_writer.py",
                 "../../scripts/tensorboard_writer.py"
