@@ -123,12 +123,11 @@ EOF
 if [ -z "$SKIP_TENSORBOARD" ]; then
     print_info "Launching TensorBoard on port ${TENSORBOARD_PORT}..."
 
-    # Detect conda environment and base path
-    CONDA_ENV="${CONDA_DEFAULT_ENV:-synexian}"
-    CONDA_BASE="/opt/homebrew/Caskroom/miniconda/base"
+    # Python with tensorboard installed: CAMERA_DEPTH_PYTHON if set, else python on PATH
+    PYTHON_BIN="${CAMERA_DEPTH_PYTHON:-python}"
 
     open_terminal "TensorBoard - Port ${TENSORBOARD_PORT}" \
-        "source ${CONDA_BASE}/etc/profile.d/conda.sh && conda activate ${CONDA_ENV} && python scripts/launch_tensorboard.py --port ${TENSORBOARD_PORT} --logdir ./runs"
+        "${PYTHON_BIN} scripts/launch_tensorboard.py --port ${TENSORBOARD_PORT} --logdir ./runs"
     sleep 2
     print_success "TensorBoard launched"
 else
@@ -142,7 +141,7 @@ echo ""
 if [[ $REPLY =~ ^[Yy]$ ]] || [[ -z $REPLY ]]; then
     print_info "Launching log monitor..."
     open_terminal "Training Monitor" \
-        "source ${CONDA_BASE}/etc/profile.d/conda.sh && conda activate ${CONDA_ENV} && python scripts/monitor_training.py --dashboard --refresh 5"
+        "${CAMERA_DEPTH_PYTHON:-python} scripts/monitor_training.py --dashboard --refresh 5"
     sleep 1
     print_success "Monitor launched"
 fi
@@ -164,10 +163,11 @@ print_header "🎯 Starting Training"
 echo ""
 cd "${PROJECT_DIR}"
 
-# Run training
+# Run training; the console output is also written to logs/training.log,
+# which is the file the log monitor follows
+set -o pipefail
 "${BUILD_DIR}/train" \
-    --config "${CONFIG_FILE}" \
-    --tensorboard true
+    --config "${CONFIG_FILE}" 2>&1 | tee "${LOGS_DIR}/training.log"
 
 # Training completed
 echo ""

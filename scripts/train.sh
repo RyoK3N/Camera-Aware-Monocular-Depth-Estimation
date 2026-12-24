@@ -3,9 +3,11 @@
 # Training Script for Camera-Aware Depth Estimation
 #
 # Usage:
-#   ./scripts/train.sh baseline_unet
+#   ./scripts/train.sh                              (settings of the config file as they are)
 #   ./scripts/train.sh geometry_aware_full --gpu 0
 #   ./scripts/train.sh intrinsics_only --debug
+#
+# EXPERIMENT is an entry of the `experiments` section of the config file.
 #
 
 set -e  # Exit on error
@@ -18,7 +20,7 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # Default values
-EXPERIMENT="baseline_unet"
+EXPERIMENT=""
 CONFIG="configs/train_config.yaml"
 GPU=0
 DEBUG=false
@@ -47,7 +49,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [EXPERIMENT] [OPTIONS]"
             echo ""
             echo "Arguments:"
-            echo "  EXPERIMENT              Experiment name from config (default: baseline_unet)"
+            echo "  EXPERIMENT              Entry of the config's experiments section (default: none, base settings)"
             echo ""
             echo "Options:"
             echo "  --config PATH          Config file path (default: configs/train_config.yaml)"
@@ -57,15 +59,13 @@ while [[ $# -gt 0 ]]; do
             echo "  -h, --help             Show this help message"
             echo ""
             echo "Available experiments:"
-            echo "  baseline_unet"
             echo "  baseline_small"
-            echo "  baseline_large"
             echo "  intrinsics_only"
+            echo "  intrinsics_attention"
             echo "  geometry_aware_full"
-            echo "  geometry_aware_lightweight"
+            echo "  ablation_no_pcl"
+            echo "  ablation_no_attention"
             echo "  ablation_rays_only"
-            echo "  ablation_film_only"
-            echo "  ablation_attention_only"
             exit 0
             ;;
         *)
@@ -103,7 +103,7 @@ fi
 
 # Print configuration
 echo -e "${GREEN}Configuration:${NC}"
-echo "  Experiment: $EXPERIMENT"
+echo "  Experiment: ${EXPERIMENT:-(base settings)}"
 echo "  Config:     $CONFIG"
 echo "  GPU:        $GPU"
 echo "  Debug:      $DEBUG"
@@ -127,7 +127,11 @@ mkdir -p checkpoints
 mkdir -p logs
 
 # Build command
-CMD="./build/train --config $CONFIG --experiment $EXPERIMENT --gpu $GPU"
+CMD="./build/train --config $CONFIG --gpu $GPU"
+
+if [ -n "$EXPERIMENT" ]; then
+    CMD="$CMD --experiment $EXPERIMENT"
+fi
 
 if [ "$DEBUG" = true ]; then
     CMD="$CMD --debug"

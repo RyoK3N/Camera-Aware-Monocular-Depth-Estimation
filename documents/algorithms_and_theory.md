@@ -26,14 +26,15 @@ The problem I study is metric monocular depth estimation when the camera changes
 
 | Component | File | How I verified it |
 |---|---|---|
-| Pinhole back-projection and ray directions | `src/preprocessing/ray_direction_computer.cpp`, `src/training/bench_main.cpp` | Unit norm by construction; same convention in both places |
-| SUN RGB-D loading, depth decoding, split | `src/data/sunrgbd_loader.cpp` | Decoded depth statistics per sensor (Section 4.2); split counts match the official 5,285 / 5,050 |
-| FiLM, CBAM, perspective correction layer | `src/layers/` | `tests/test_models.cpp` (shape, identity initialisation, finite outputs) |
-| Baseline, intrinsics-conditioned and geometry-aware networks | `src/models/` | `tests/test_models.cpp` (forward and backward pass) and end-to-end training with `bench` |
-| Losses | `src/loss/depth_loss.h` | `tests/test_models.cpp`; components logged during training |
-| Metrics and diagnostics | `src/training/bench_main.cpp` | Evaluation of an untrained model gives the expected ground-truth statistics; checkpoint save and reload reproduces identical metrics |
+| Pinhole back-projection and ray directions | `src/layers/camera_utils.h`, `src/preprocessing/ray_direction_computer.cpp` | `tests/test_dataloader.cpp`: rays equal $K^{-1}[u, v, 1]^\top$ for the final intrinsics and have unit norm; `tests/test_models.cpp`: downsampled rays match the rays of the block centres |
+| SUN RGB-D loading, depth decoding, split | `src/data/sunrgbd_loader.cpp` | `tests/test_dataloader.cpp` (split sizes 5,285 / 5,050, no overlap, plausible depth); audit of all 10,335 images (Section 4.2) |
+| Resize, crop and flip with matching intrinsics | `src/data/sunrgbd_loader.cpp` | `tests/test_dataloader.cpp`; comparison of loader outputs with the raw files (Section 4.5) |
+| FiLM, CBAM, perspective correction layer | `src/layers/` | `tests/test_models.cpp` (shape, identity initialisation, finite outputs, batch-size independence) |
+| Baseline, intrinsics-conditioned and geometry-aware networks | `src/models/` | `tests/test_models.cpp` (forward and backward pass, initial depth prior) and end-to-end training with `bench` |
+| Losses | `src/loss/depth_loss.h` | `tests/test_models.cpp` (masking, point loss against an explicit back-projection); components logged during training |
+| Training loop, metrics and diagnostics | `src/training/depth_engine.h` | Shared by `train`, `bench` and `evaluate`, so all three measure in the same way; the batch-size-one diagnostic reproduces the batched result |
 
-All 12 tests in `tests/test_models.cpp` pass.
+All 18 tests in `tests/test_models.cpp` and all checks in `tests/test_dataloader.cpp` pass.
 
 ---
 
@@ -75,11 +76,13 @@ Every geometric operation in the loader updates $K$ so that image and camera sta
 
 | Operation | Update |
 |---|---|
-| Resize by $(s_x, s_y)$ | $f_x \leftarrow s_x f_x$, $c_x \leftarrow s_x c_x$, $f_y \leftarrow s_y f_y$, $c_y \leftarrow s_y c_y$ |
+| Resize by $(s_x, s_y)$ | $f_x \leftarrow s_x f_x$, $c_x \leftarrow s_x (c_x + \tfrac12) - \tfrac12$, $f_y \leftarrow s_y f_y$, $c_y \leftarrow s_y (c_y + \tfrac12) - \tfrac12$ |
 | Crop with offset $(x_0, y_0)$ | $c_x \leftarrow c_x - x_0$, $c_y \leftarrow c_y - y_0$ |
 | Horizontal flip, width $W$ | $c_x \leftarrow W - c_x - 1$ |
 
-A crop followed by a resize back to the input size therefore increases the effective focal length. Random-crop augmentation is the only source of focal-length variation beyond the four sensors of the dataset.
+Pixel centres have integer coordinates, so pixel $u$ covers the interval $[u - \tfrac12, u + \tfrac12]$. A resize maps the centre $u$ to $s_x (u + \tfrac12) - \tfrac12$, and the principal point moves in the same way. The images of the four sensors do not have the 4:3 aspect ratio of the network input, so $s_x \neq s_y$ and the two focal lengths are scaled separately.
+
+A crop followed by a resize to the input size increases the effective focal length. Random-crop augmentation is the only source of focal-length variation beyond the cameras of the dataset (Section 4.1).
 
 ---
 
@@ -96,8 +99,10 @@ with integer pixel indices $u \in [0, W)$ and $v \in [0, H)$. The ray map has th
 
 There are two implementations with the same convention:
 
-- `RayDirectionComputer::computeRayDirections` (Eigen) with the `preprocess_rays` tool, for writing ray maps to disk.
-- `raysFromK` in `src/training/bench_main.cpp`, which computes the ray map on the device from the augmented $K$ of each batch. This is what I use for training, because it is guaranteed to match the crop, flip and resize that were applied to the image.
+- `raysFromIntrinsics` in `src/layers/camera_utils.h` computes the ray map from the final $K$ of each sample, after crop, flip and resize. The loader and the training engine both use it, so the rays always match the image the network sees.
+- `RayDirectionComputer::computeRayDirections` (Eigen) with the `preprocess_rays` tool writes ray maps to disk. Training does not read these files.
+
+**Rays at lower resolutions.** The perspective correction layer (Section 5.4) needs the rays of a feature map that is $k$ times smaller than the image. The normalised coordinates $(x, y) = (r_x / r_z,\ r_y / r_z)$ are linear in the pixel coordinates, so their average over a $k \times k$ block is exactly the coordinate of the block centre. `downsampleRays` averages $(x, y)$ and normalises again, which gives the unit ray through the centre of every feature cell. Averaging the unit vectors directly would not give unit vectors.
 
 ---
 
@@ -107,15 +112,17 @@ There are two implementations with the same convention:
 
 I train on SUN RGB-D [5], which contains 10,335 RGB-D images from four sensors. The counts below are from `data/manifests/sunrgbd_split.json`, which carries the official split.
 
-| Sensor | Train | Test | Image size | $f_x / W$ |
-|---|---|---|---|---|
-| Kinect v1 (`kv1`) | 1,073 | 930 | 561 x 427 | 0.925 |
-| Kinect v2 (`kv2`) | 1,924 | 1,860 | 730 x 530 | 0.725 |
-| RealSense (`realsense`) | 587 | 572 | 681 x 531 | 1.017 |
-| Xtion (`xtion`) | 1,701 | 1,688 | 591 x 441 | 0.965 |
-| Total | 5,285 | 5,050 | | |
+| Sensor | Train | Test | Image size | $f_x / W$ (median) | Distinct $K$ |
+|---|---|---|---|---|---|
+| Kinect v1 (`kv1`) | 1,073 | 930 | 561 x 427 | 0.925 | 2 |
+| Kinect v2 (`kv2`) | 1,924 | 1,860 | 730 x 530 | 0.725 | 1 |
+| RealSense (`realsense`) | 587 | 572 | 681 x 531 | 1.019 | 2 |
+| Xtion (`xtion`) | 1,701 | 1,688 | 591 x 441 | 0.965 | 3 |
+| Total | 5,285 | 5,050 | | | 8 |
 
-The normalised focal length differs by about 40% between the widest and the narrowest sensor. For cross-dataset evaluation I use the ScanNet [6] validation frames converted to the same on-disk layout with `scripts/prepare_eval_datasets.py`.
+The normalised focal length differs by about 40% between the widest and the narrowest sensor, but the whole dataset contains only eight different intrinsic matrices. The intrinsics therefore identify the sensor, and a network could use them to learn one depth bias per sensor instead of the relation of Section 2.3. The random crop of Section 4.4 turns the eight focal lengths into a continuous range, which is why I keep it enabled for every model that receives the camera.
+
+For cross-dataset evaluation I use the ScanNet [6] validation frames converted to the same on-disk layout with `scripts/prepare_eval_datasets.py`.
 
 ### 4.2 Depth decoding
 
@@ -125,7 +132,18 @@ $$
 d = \frac{(v \gg 3) \;|\; (v \ll 13)}{1000} \quad \text{metres},
 $$
 
-with 16-bit arithmetic. Reading the raw value as millimetres gives depths about eight times too large. On 40 images per sensor I measured a mean decoded depth between 2.10 m and 2.89 m, and between 8% (Kinect v1) and 33% (RealSense) of the pixels are sensor holes with value zero.
+with 16-bit arithmetic. Reading the raw value as millimetres gives depths about eight times too large.
+
+I checked the decoded depth of all 10,335 images:
+
+| Sensor | Median depth of an image (median over images) | Sensor holes (median share of pixels) |
+|---|---|---|
+| Kinect v1 | 2.31 m | 6% |
+| Kinect v2 | 2.06 m | 21% |
+| RealSense | 1.86 m | 31% |
+| Xtion | 2.16 m | 2% |
+
+Every image has one RGB file and one depth file of the same size and a well-formed intrinsics matrix without skew. Fewer than 0.01% of the valid pixels reach the 10 m limit of Section 4.3, and no image has fewer than 100 valid pixels. I load the raw depth (`depth/`), not the inpainted version (`depth_bfx/`), so that the network is never supervised with filled-in values; holes have the value zero and are masked.
 
 ### 4.3 Validity mask
 
@@ -140,19 +158,37 @@ $$
 ```mermaid
 flowchart TD
     A[RGB JPEG + depth PNG + intrinsics.txt] --> B[Decode depth to metres]
-    B --> C[Resize to 240 x 320<br/>bilinear RGB, nearest depth, update K]
-    C --> D{Training?}
-    D -- no --> H[Sample: RGB, depth, K]
-    D -- yes --> E[Random crop, scale 0.7 to 1.0<br/>shift principal point]
+    B --> D{Training split and<br/>augmentation enabled?}
+    D -- yes --> E[Random crop at native resolution<br/>scale 0.7 to 1.0, shift principal point]
     E --> F[Horizontal flip, p = 0.5<br/>mirror principal point]
     F --> G[Brightness and contrast jitter, 0.8 to 1.2]
-    G --> G2[Resize back to 240 x 320, update K]
-    G2 --> H
+    G --> C
+    D -- no --> C[Resize once to 240 x 320<br/>anti-aliased bilinear RGB<br/>nearest depth through pixel centres<br/>update K]
+    C --> H[Sample: RGB, depth, K]
     H --> I[Batch on device]
     I --> J[Ray map and 4-vector fx, fy, cx, cy from K]
 ```
 
-RGB values are scaled to $[0, 1]$. Depth is resized with nearest-neighbour interpolation so that holes are not blended into valid depth.
+RGB values are scaled to $[0, 1]$. I augment at the native resolution and resize once, so a crop does not throw away resolution that is then interpolated back. A crop that keeps a share $s \in [0.7, 1]$ of each side multiplies the focal length of the resized image by $1 / s$, between 1.0 and 1.43.
+
+Two details of the resize matter for the registration between image, depth and camera:
+
+- The images are reduced by a factor of about two. Plain bilinear sampling reads only the four nearest source pixels and aliases fine texture, so I apply the bilinear filter with anti-aliasing.
+- Depth is resized with nearest-neighbour sampling, so that no depth is invented across object boundaries or sensor holes. Target pixel $i$ takes the source pixel under its centre, $\lfloor (i + \tfrac12) / s \rfloor$, which is the convention of the image resize and of the intrinsics update in Section 2.4 (`resizeNearestCentre` in `src/layers/camera_utils.h`). Taking the top-left source pixel $\lfloor i / s \rfloor$ instead shifts the depth map by up to one source pixel against the image.
+
+### 4.5 Verification against the raw files
+
+To check the loader independently of its own code I wrote 40 plain and 80 augmented samples to disk and reconstructed each one from the raw files, using only the intrinsics that the loader returned. For an output pixel $(u', v')$ the returned $K'$ gives normalised coordinates $(x, y)$, and the original $K$ maps these back to a pixel of the raw image ($x$ is negated for a flipped sample).
+
+| Check | Result |
+|---|---|
+| Loader depth equals the raw depth at the pixel predicted by $K'$ (within 2 cm) | 100.00% of the valid pixels for plain samples, 99.99% for augmented samples |
+| Pattern of sensor holes | identical |
+| Rays against $K'^{-1}[u, v, 1]^\top$ | maximum error $1.2 \times 10^{-7}$ |
+| Flipped samples | 41 of 80, all consistent with the mirrored principal point |
+| Focal-length factor of the crop | 1.00 to 1.43, as configured |
+
+With the top-left sampling described above the first number was 92%, which is how I found that error.
 
 ---
 
@@ -177,18 +213,18 @@ $$
 The generator in `src/layers/film_layer.h` is
 
 $$
-\mathbf{h}_1 = \text{ReLU}(\text{BN}(W_1 \mathbf{k})), \quad
-\mathbf{h}_2 = \text{ReLU}(\text{BN}(W_2 \mathbf{h}_1)), \quad
+\mathbf{h}_1 = \text{ReLU}(W_1 \mathbf{k} + \mathbf{b}_1), \quad
+\mathbf{h}_2 = \text{ReLU}(W_2 \mathbf{h}_1 + \mathbf{b}_2), \quad
 \gamma = W_\gamma \mathbf{h}_2 + \mathbf{1}, \quad
 \beta = W_\beta \mathbf{h}_2,
 $$
 
-with hidden sizes 128 and 256 and batch normalisation [8]. $W_\gamma$ and $W_\beta$ are initialised from $\mathcal{N}(0, 0.01^2)$, so the layer starts close to the identity.
+with hidden sizes 128 and 256. $W_\gamma$ and $W_\beta$ are initialised from $\mathcal{N}(0, 0.01^2)$, so the layer starts close to the identity.
 
 ```mermaid
 flowchart LR
-    K[k = fx/W, fy/H, cx, cy] --> M1[Linear 4 to 128<br/>BN, ReLU]
-    M1 --> M2[Linear 128 to 256<br/>BN, ReLU]
+    K[k = fx/W, fy/H, cx, cy] --> M1[Linear 4 to 128<br/>ReLU]
+    M1 --> M2[Linear 128 to 256<br/>ReLU]
     M2 --> G[Linear to C: gamma]
     M2 --> B[Linear to C: beta]
     F[Features B x C x H x W] --> X((x))
@@ -201,7 +237,7 @@ flowchart LR
 Two properties of my implementation are worth knowing:
 
 - FiLM applies the same scale and shift at every spatial position, so it can express a global change such as "everything is farther" but not a position-dependent one. The ray map of Section 3 is the dense counterpart.
-- The batch-normalisation layers of the generator are skipped when the batch contains a single sample. I therefore always evaluate with a batch size larger than one, and the diagnostics in Section 10 include a batch-size-one run to measure the effect.
+- The generator has no batch normalisation. The modulation of one image must depend only on the camera of that image. With batch statistics in the generator it would also depend on which other cameras are in the batch, and the prediction would change with the batch size. `tests/test_models.cpp` checks that the prediction of an image is the same alone and inside a batch, and the diagnostics in Section 10 repeat the check on real data.
 
 ### 5.3 Convolutional Block Attention Module (CBAM)
 
@@ -215,23 +251,33 @@ $$
 \mathbf{M}_s = \sigma\big(\text{Conv}_{7 \times 7}([\text{mean}_c(\mathbf{F}');\ \text{max}_c(\mathbf{F}')])\big), \qquad \mathbf{F}'' = \mathbf{M}_s \odot \mathbf{F}'.
 $$
 
-The shared MLP reduces the channels by a factor of 16. CBAM does not receive the camera; it is a generic refinement module.
+The shared MLP reduces the channels by a factor of 16. CBAM does not receive the camera; it is a generic refinement module, and I can switch it off to measure the camera components alone (Section 6.3).
 
 ### 5.4 Perspective Correction Layer (PCL)
 
-The PCL in `src/layers/pcl_layer.h` is a spatial transformer [10] whose localisation network also sees the camera. It predicts one affine warp per image and resamples the feature map with it:
+The PCL in `src/layers/pcl_layer.h` is a residual block [10] that corrects a feature map with the viewing ray of every feature cell:
 
-1. Global average pooling of the features gives a vector $\mathbf{g} \in \mathbb{R}^C$.
-2. An MLP with two hidden layers of 128 units maps $[\mathbf{g};\ \mathbf{k}]$ to six parameters $(s_x, s_y, t_x, t_y, \theta, \kappa)$.
-3. The sampling matrix is
 $$
-\Theta = \begin{bmatrix} s_x \cos\theta & -\sin\theta + \kappa & t_x \\ \sin\theta & s_y \cos\theta & t_y \end{bmatrix}.
+\mathbf{F}' = \mathbf{F} + W_2\, \text{ReLU}\big(\text{BN}(W_1 [\mathbf{F};\ \mathbf{R}])\big).
 $$
-4. The output is the bilinear resampling of the input on the grid $\Theta\,[x, y, 1]^\top$ in normalised coordinates, with zero padding.
 
-The last linear layer has zero weights and the bias $(1, 1, 0, 0, 0, 0)$, so the layer is the identity at initialisation.
+$\mathbf{R}$ is the ray map at the resolution of $\mathbf{F}$ (Section 3), $W_1$ is a 3 x 3 convolution over the concatenation of features and rays, and $W_2$ is a 1 x 1 convolution. $W_2$ is initialised to zero, so the layer is the identity at initialisation and learns its correction during training.
 
-I want to be precise about what this layer is. It is a learned global affine warp conditioned on the camera. It is not an analytic rectification derived from $K$, and the ray-direction argument of its `forward` function is currently unused.
+```mermaid
+flowchart LR
+    F[Features B x C x h x w] --> CAT[Concatenate]
+    R[Ray map B x 3 x H x W] --> DS[Rays of the cell centres<br/>B x 3 x h x w]
+    DS --> CAT
+    CAT --> C1[Conv 3 x 3, BN, ReLU]
+    C1 --> C2[Conv 1 x 1<br/>zero initialised]
+    F --> ADD((+))
+    C2 --> ADD
+    ADD --> O[Corrected features]
+```
+
+Feeding per-pixel camera maps to the decoder at every scale follows CAM-Convs [2]. Concatenating coordinate channels to the input of a convolution follows CoordConv [20].
+
+I want to be precise about what this layer is. It is a learned, position-dependent correction that sees the camera through the rays. It is not an analytic rectification derived from $K$. It never resamples the feature map, so the features stay aligned with the skip connections and with the output pixels. It also adds parameters: 0.9 M of the 9.8 M parameters of the full model at 32 features.
 
 ---
 
@@ -245,13 +291,19 @@ $$
 
 so predictions are bounded to $(0, d_{max})$.
 
-| Model (`bench --model`) | Camera input | Levels | Parameters, 32 features | Parameters, 64 features |
+**Initial depth.** With a zero bias in the last convolution an untrained network predicts $d_{max} / 2 = 5$ m everywhere, about twice the typical indoor depth of Section 4.2. The first few hundred steps are then spent on moving one global scale. I initialise the bias to $\log(p / (1 - p))$ with $p = 0.25$, so that training starts at $d_{max} / 4 = 2.5$ m (`initDepthOutputBias` in `src/layers/depth_head.h`). This is the prior-probability initialisation that Lin et al. [21] use for the output of a detector.
+
+All networks have four resolution levels and a bottleneck, with the same channel widths, so that a comparison isolates the camera components.
+
+| Model (`bench --model`) | `train` config (`model.architecture`) | Camera input | Parameters, 32 features | Parameters, 64 features |
 |---|---|---|---|---|
-| `baseline` | none | 4 + bottleneck | 7.76 M | 31.04 M |
-| `intrinsics` | FiLM in every block | 4 + bottleneck | 8.83 M | 32.86 M |
-| `intrinsics_att` | FiLM in every block, CBAM in the decoder | 4 + bottleneck | 8.84 M | 32.91 M |
-| `geometry_light` | rays + FiLM + PCL + CBAM | 4 + bottleneck | 9.02 M | 33.28 M |
-| `geometry` | rays + FiLM + PCL + CBAM | 5 + bottleneck | 33.47 M | 129.07 M |
+| `baseline` | `baseline_unet` | none | 7.76 M | 31.04 M |
+| `intrinsics` | `intrinsics_unet` | FiLM in every block | 8.82 M | 32.85 M |
+| `intrinsics_att` | `intrinsics_unet`, `use_attention: true` | FiLM in every block, CBAM in the decoder | 8.83 M | 32.90 M |
+| `geometry_rays` | `geometry_aware`, `use_pcl: false`, `use_attention: false` | rays at the input + FiLM | 8.82 M | 32.86 M |
+| `geometry_nopcl` | `geometry_aware`, `use_pcl: false` | rays + FiLM + CBAM | 8.88 M | 33.08 M |
+| `geometry_noatt` | `geometry_aware`, `use_attention: false` | rays + FiLM + PCL | 9.71 M | 36.37 M |
+| `geometry` | `geometry_aware` | rays + FiLM + PCL + CBAM | 9.77 M | 36.59 M |
 
 The parameter counts are the ones reported by `bench` at start-up.
 
@@ -271,35 +323,35 @@ in the encoder, the bottleneck and the decoder. `IntrinsicsAttentionUNet` adds a
 
 ### 6.3 Geometry-aware network
 
-`src/models/geometry_aware_network.h`. This network combines all three mechanisms.
+`src/models/geometry_aware_network.h`. This network combines the three camera mechanisms: rays at the input, FiLM in every block and a PCL at every decoder scale. CBAM is an optional fourth component.
 
 ```mermaid
 flowchart TD
     RGB[RGB 3 x H x W] --> CAT[Concatenate: 6 channels]
     RAY[Ray map 3 x H x W] --> CAT
     CAT --> E1[Encoder block 1<br/>Conv, FiLM, Conv]
-    E1 --> E2[Encoder blocks 2..N<br/>MaxPool, Conv, FiLM, Conv, CBAM]
+    E1 --> E2[Encoder blocks 2 to 4<br/>MaxPool, Conv, FiLM, Conv, CBAM]
     E2 --> BN[Bottleneck<br/>MaxPool, Conv, FiLM, Conv, CBAM]
     BN --> U[Transposed convolution x2]
-    U --> P[PCL: affine warp from pooled features and k]
+    U --> P[PCL: residual correction<br/>from features and rays at this scale]
+    RAY --> P
     P --> C2[Concatenate with skip]
     E2 -. skip .-> C2
     E1 -. skip .-> C2
     C2 --> D[Conv, FiLM, Conv, CBAM]
-    D -->|repeat per level| U
+    D -->|repeat for 4 scales| U
     D --> OUT[1 x 1 Conv, sigmoid x d_max]
     KV[k = normalised intrinsics] --> E1
     KV --> E2
     KV --> BN
-    KV --> P
     KV --> D
 ```
 
 Details that matter when reading results:
 
-- The ray map enters only at the first block. Deeper blocks receive the camera through FiLM.
-- The PCL warps the upsampled decoder features before they are concatenated with the skip connection. The skip features are not warped.
-- `geometry` has one more resolution level than the other networks and therefore about four times as many parameters at the same width. For a comparison at equal capacity I use `geometry_light`, which has the same depth as the baseline.
+- The ray map enters the encoder only at the first block. In the decoder the PCL adds the rays again at every scale. All blocks receive the camera through FiLM.
+- The PCL corrects the upsampled decoder features before they are concatenated with the skip connection. It does not move features, so both inputs of the concatenation refer to the same pixels.
+- `use_pcl` and `use_attention` switch the PCL and CBAM off. The four combinations are the models `geometry`, `geometry_noatt`, `geometry_nopcl` and `geometry_rays` of the table above. `geometry_rays` differs from `intrinsics` only by the three ray channels at the input.
 
 ---
 
@@ -348,30 +400,31 @@ I use first-order depth gradients and normalise the depth by its image mean so t
 
 ### 7.4 Back-projected point loss
 
-This term is called `ReprojectionLoss` in the code. It back-projects prediction and ground truth with the same intrinsics (Section 2.2) and penalises the Euclidean distance between the two points:
+`BackProjectionLoss` back-projects prediction and ground truth with the same intrinsics (Section 2.2) and penalises the Euclidean distance between the two points:
 
 $$
 L_{point} = \frac{1}{N} \sum_i \big\| \mathbf{P}(u_i, v_i, \hat{d}_i) - \mathbf{P}(u_i, v_i, d_i) \big\|_2
 = \frac{1}{N} \sum_i |\hat{d}_i - d_i| \sqrt{x_i^2 + y_i^2 + 1}.
 $$
 
-The second form follows directly from the back-projection equations. It shows what the term really is: an L1 loss on depth that weights each pixel by the length of its un-normalised ray, so errors towards the image border count more, and the weight depends on the field of view. Supervising depth in 3D space rather than in the image plane follows the idea of Yin et al. [15], who build their loss on the reconstructed point cloud. My term is simpler than theirs: it compares corresponding points and does not use surface normals. It does not involve a second view, so it is not a photometric reprojection error.
+The second form follows directly from the back-projection equations, because both points lie on the same viewing ray. It shows what the term really is: an L1 loss on depth in metres that weights each pixel by the length of its un-normalised ray, so errors towards the image border count more, and the weight depends on the field of view. `tests/test_models.cpp` checks the implementation against an explicit back-projection of both depth maps. Supervising depth in 3D space rather than in the image plane follows the idea of Yin et al. [15], who build their loss on the reconstructed point cloud. My term is simpler than theirs: it compares corresponding points and does not use surface normals. It does not involve a second view, so it is not a photometric reprojection error.
 
 ---
 
 ## 8. Optimisation
 
-The `bench` trainer applies the following recipe, with the values from `configs/train_config_m4pro.yaml`.
+`train`, `bench` and `evaluate` share one training and evaluation engine (`src/training/depth_engine.h`). `train` reads a YAML configuration (`src/training/train_config.h`), `bench` takes the same settings from the command line. The values below are those of `configs/train_config_m4pro.yaml`.
 
 | Setting | Value | Source |
 |---|---|---|
-| Optimiser | AdamW, $\beta = (0.9, 0.999)$, weight decay $10^{-5}$ | Kingma and Ba [16], Loshchilov and Hutter [17] |
+| Optimiser | AdamW, $\beta = (0.9, 0.999)$, weight decay $10^{-5}$ (Adam and SGD with momentum are available) | Kingma and Ba [16], Loshchilov and Hutter [17] |
 | Learning rate | $2 \times 10^{-4}$ | |
-| Warm-up | linear over the first 2 epochs, per step | |
-| Decay | multiply by 0.5 every 10 epochs | |
+| Warm-up | linear from zero over the first 2 epochs, per step | |
+| Decay | `step`: multiply by 0.5 every 10 epochs; `cosine`: half a cosine from the learning rate to `lr_min` over all epochs, without restarts; `none` | Loshchilov and Hutter [22] for the cosine schedule |
 | Gradient clipping | global norm 1.0 | Pascanu et al. [18] |
 | Batch size | 16, shuffled every epoch, last incomplete batch dropped | |
 | Input size | 240 x 320 | |
+| Early stopping | stop when the monitored validation metric (AbsRel) has not improved by $10^{-4}$ for 20 epochs | |
 
 ```mermaid
 flowchart TD
@@ -380,20 +433,23 @@ flowchart TD
     L --> F[Forward: model of RGB, rays, k]
     F --> M[Validity mask from ground truth]
     M --> LO[Combined loss]
-    LO --> CK{Loss finite?}
+    LO --> CK{Loss and gradient finite?}
     CK -- no --> SK[Skip batch, count it]
     CK -- yes --> BW[Backward, clip gradient norm to 1.0]
-    BW --> ST[AdamW step with scheduled learning rate]
+    BW --> ST[Optimiser step with scheduled learning rate]
     ST --> MORE{More batches?}
     SK --> MORE
     MORE -- yes --> L
-    MORE -- no --> V[Every 5 epochs: metrics on 500 test images]
-    V --> E{More epochs?}
+    MORE -- no --> V{Validation epoch?}
+    V -- yes --> VM[Metrics on the validation split<br/>save best.pt if the monitored metric improved]
+    V -- no --> CP
+    VM --> CP[Save last.pt with optimiser state<br/>append metrics to the CSV log]
+    CP --> E{More epochs and<br/>no early stop?}
     E -- yes --> S
-    E -- no --> FIN[Save checkpoint, full evaluation, diagnostics]
+    E -- no --> FIN[Final evaluation and diagnostics]
 ```
 
-The older `train` executable uses Adam with a constant learning rate, builds only the baseline model and does not shuffle. I keep it for the TensorBoard integration; all model comparisons use `bench`.
+Each loader thread has its own augmentation random stream derived from the seed. `last.pt` is written together with the optimiser state and the epoch counter, so `train --resume` continues the schedule where it stopped.
 
 ---
 
@@ -422,7 +478,7 @@ A camera-aware model should mainly improve the scale error; the median-scaled me
 
 ## 10. Camera-awareness diagnostics
 
-Average accuracy on a test set that shares its cameras with the training set says little about whether a network uses the camera. `bench` therefore runs three controlled experiments on 1,000 evenly spaced test images.
+Average accuracy on a test set that shares its cameras with the training set says little about whether a network uses the camera. `bench` and `evaluate` therefore run three controlled experiments on 1,000 evenly spaced test images (`runDiagnostics` in `src/training/depth_engine.h`).
 
 ```mermaid
 flowchart LR
@@ -438,7 +494,7 @@ flowchart LR
 
 **Intrinsics perturbation.** The image is unchanged and the focal length given to the network is multiplied by $s \in \{0.5, 0.75, 1.5, 2\}$. By the argument of Section 2.3 the ideal response is a mean prediction that scales with $s$. No response at all means the network ignores its camera input. For the baseline the response is zero by construction, which serves as a check of the experiment.
 
-**Batch size 1.** The same images are evaluated one at a time. Any difference from the batched result exposes code paths that depend on the batch size (Section 5.2).
+**Batch size 1.** The same images are evaluated one at a time. In evaluation mode the prediction of an image must not depend on the other images of the batch, so this run has to reproduce the batched result exactly. Any difference exposes a code path that depends on the batch size (Section 5.2).
 
 ---
 
@@ -455,7 +511,7 @@ Only peer-reviewed publications are listed.
 7. E. Perez, F. Strub, H. de Vries, V. Dumoulin, A. Courville. FiLM: Visual reasoning with a general conditioning layer. *AAAI Conference on Artificial Intelligence*, 2018.
 8. S. Ioffe, C. Szegedy. Batch normalization: Accelerating deep network training by reducing internal covariate shift. *International Conference on Machine Learning (ICML)*, 2015.
 9. S. Woo, J. Park, J.-Y. Lee, I. S. Kweon. CBAM: Convolutional block attention module. *European Conference on Computer Vision (ECCV)*, 2018.
-10. M. Jaderberg, K. Simonyan, A. Zisserman, K. Kavukcuoglu. Spatial transformer networks. *Advances in Neural Information Processing Systems (NeurIPS)*, 2015.
+10. K. He, X. Zhang, S. Ren, J. Sun. Deep residual learning for image recognition. *IEEE Conference on Computer Vision and Pattern Recognition (CVPR)*, 2016.
 11. O. Ronneberger, P. Fischer, T. Brox. U-Net: Convolutional networks for biomedical image segmentation. *Medical Image Computing and Computer-Assisted Intervention (MICCAI)*, 2015.
 12. D. Eigen, C. Puhrsch, R. Fergus. Depth map prediction from a single image using a multi-scale deep network. *Advances in Neural Information Processing Systems (NeurIPS)*, 2014.
 13. R. Ranftl, K. Lasinger, D. Hafner, K. Schindler, V. Koltun. Towards robust monocular depth estimation: Mixing datasets for zero-shot cross-dataset transfer. *IEEE Transactions on Pattern Analysis and Machine Intelligence*, 44(3):1623-1637, 2022.
@@ -465,3 +521,6 @@ Only peer-reviewed publications are listed.
 17. I. Loshchilov, F. Hutter. Decoupled weight decay regularization. *International Conference on Learning Representations (ICLR)*, 2019.
 18. R. Pascanu, T. Mikolov, Y. Bengio. On the difficulty of training recurrent neural networks. *International Conference on Machine Learning (ICML)*, 2013.
 19. T. Zhou, M. Brown, N. Snavely, D. G. Lowe. Unsupervised learning of depth and ego-motion from video. *IEEE Conference on Computer Vision and Pattern Recognition (CVPR)*, 2017.
+20. R. Liu, J. Lehman, P. Molino, F. Petroski Such, E. Frank, A. Sergeev, J. Yosinski. An intriguing failing of convolutional neural networks and the CoordConv solution. *Advances in Neural Information Processing Systems (NeurIPS)*, 2018.
+21. T.-Y. Lin, P. Goyal, R. Girshick, K. He, P. Dollár. Focal loss for dense object detection. *IEEE International Conference on Computer Vision (ICCV)*, 2017.
+22. I. Loshchilov, F. Hutter. SGDR: Stochastic gradient descent with warm restarts. *International Conference on Learning Representations (ICLR)*, 2017.

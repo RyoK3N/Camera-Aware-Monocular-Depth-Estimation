@@ -24,13 +24,14 @@ cd Camera-Aware-Monocular-Depth-Estimation
 
 ## 1. What is covered
 
-TensorBoard logging is implemented for the `train` executable (`src/training/train_main.cpp`), which trains the baseline U-Net through `TensorBoardTrainerEnhanced`. The `bench` executable, which I use to compare all model families, does not write TensorBoard events; it writes `train_log.csv` and `results.json` into its output directory instead.
+TensorBoard logging is implemented for the `train` executable (`src/training/train_main.cpp`), which trains every model family from a YAML configuration. The training loop itself is in `src/training/depth_engine.h` and is shared with `bench`. `bench`, which I use for quick model comparisons from the command line, runs the same loop without a logger; it writes `train_log.csv` and `results.json` into its output directory instead.
 
 | File | Role |
 |---|---|
 | `src/training/tensorboard_logger_v2.h` | C++ logger: turns calls into JSON lines and writes them to a pipe |
 | `scripts/tensorboard_writer.py` | Python service: reads the JSON lines and writes event files |
-| `src/training/tensorboard_trainer_enhanced.h` | Training loop that decides what is logged and when |
+| `src/training/depth_engine.h` | Training loop that decides what is logged and when |
+| `src/training/train_main.cpp` | Creates the logger and writes the model description and the hyperparameters |
 | `scripts/launch_tensorboard.py`, `scripts/start_tensorboard.sh` | Start the TensorBoard server |
 | `tests/test_tensorboard_logger.cpp` | Round-trip test of the logger |
 
@@ -65,7 +66,7 @@ sequenceDiagram
 Design choices and their consequences:
 
 - **One JSON object per line.** The protocol is easy to inspect and to replay by hand (Section 8).
-- **Images go through a temporary PNG.** The logger writes the tensor to `<log_dir>/temp_<tag>_<step>.png` and sends the path. Slashes in the tag are replaced by underscores in the file name.
+- **Images go through a temporary PNG.** The logger writes the tensor to `<log_dir>/temp_<tag>_<step>.png` and sends the path. The writer deletes the file once the image is in the event file. Slashes in the tag are replaced by underscores in the file name.
 - **Histograms are subsampled** to at most about 10,000 values before they are sent.
 - **The writer flushes after every command**, so plots update within about a second. This costs I/O and is a choice for debugging rather than for throughput.
 - **A missing writer does not stop training.** The logger ignores `SIGPIPE`; if the Python process cannot start, training continues without events.
@@ -134,9 +135,11 @@ The settings that control logging are read from the YAML config:
 | `logging.tensorboard.tensorboard_dir` | Root directory of the event files | `./runs` |
 | `experiment.name` | Sub-directory for this run | `baseline_unet_m4pro` |
 | `training.log_interval` | Batches between batch-level scalars | 10 |
-| `training.val_interval` | Epochs between validation passes | 10 |
-| `logging.tensorboard.log_histogram_interval` | Epochs between histograms | 5 |
-| `visualization.num_viz_samples` | Images logged per epoch | 8 |
+| `training.val_interval` | Epochs between validation passes | 5 |
+| `validation.max_images` | Validation images per pass (0 = whole split) | 0 |
+| `logging.tensorboard.log_image_interval` | Epochs between prediction panels (0 = none) | 1 |
+| `logging.tensorboard.num_images` | Panels logged each time | 8 |
+| `logging.tensorboard.log_histogram_interval` | Epochs between histograms (0 = none) | 0 |
 
 ---
 
@@ -144,34 +147,38 @@ The settings that control logging are read from the YAML config:
 
 ```mermaid
 flowchart TD
-    S[Training starts] --> H[Once: hyperparameters, model description as text]
-    H --> B[Every log_interval batches:<br/>batch_loss/train, training/gradient_norm]
-    B --> EP[End of every epoch:<br/>loss/train, training/learning_rate,<br/>loss_components/*, training/epoch_time_seconds,<br/>predictions/sample_i images]
-    EP --> V{epoch divisible by val_interval?}
-    V -- yes --> VM[loss/val and metrics/*]
-    V -- no --> HI
-    VM --> HI{epoch divisible by histogram interval?}
-    HI -- yes --> HG[weights/* and gradients/* histograms,<br/>gradients/norm, max, min]
-    HI -- no --> N[training/total_time_seconds]
-    HG --> N
-    N --> B
+    S[Training starts] --> H[Once: model description as text]
+    H --> B[Every log_interval steps:<br/>batch_loss/train, training/gradient_norm]
+    B --> EP[End of every epoch:<br/>loss/train, training/learning_rate,<br/>loss_components/*, training/epoch_time_seconds,<br/>training/images_per_second]
+    EP --> HI{histogram epoch?}
+    HI -- yes --> HG[weights/* and gradients/* histograms]
+    HI -- no --> V
+    HG --> V{validation epoch?}
+    V -- yes --> VM[loss/val, metrics/*, metrics_by_sensor/*]
+    V -- no --> IM
+    VM --> IM{image epoch?}
+    IM -- yes --> PN[predictions/sample_i panels]
+    IM -- no --> N{more epochs?}
+    PN --> N
+    N -- yes --> B
+    N -- no --> HP[Once: hyperparameters with the final metrics]
 ```
 
 | Tag | Tab | Content | Frequency |
 |---|---|---|---|
-| `batch_loss/train` | Scalars | Combined loss of one batch | every `log_interval` batches |
-| `training/gradient_norm` | Scalars | Global gradient norm, measured after clipping | every `log_interval` batches |
+| `batch_loss/train` | Scalars | Combined loss of one batch | every `log_interval` steps |
+| `training/gradient_norm` | Scalars | Global gradient norm, measured before clipping | every `log_interval` steps |
 | `loss/train` | Scalars | Mean combined loss of the epoch | every epoch |
-| `training/learning_rate` | Scalars | Learning rate of the optimiser | every epoch |
-| `loss_components/si_loss`, `grad_loss`, `smooth_loss`, `reproj_loss` | Scalars | Unweighted loss terms, evaluated on the first training sample | every epoch |
-| `training/epoch_time_seconds`, `training/total_time_seconds` | Scalars | Wall time | every epoch |
-| `loss/val` | Scalars | Combined loss on up to 500 validation images | every `val_interval` epochs |
-| `metrics/abs_rel`, `sq_rel`, `rmse`, `rmse_log`, `a1`, `a2`, `a3` | Scalars | Depth metrics on the same images | every `val_interval` epochs |
-| `predictions/sample_i` | Images | Panel: RGB, ground truth, prediction, error map | every epoch |
-| `weights/*`, `gradients/*` | Histograms | Per-parameter distributions | every histogram interval |
-| `gradients/norm`, `gradients/max`, `gradients/min` | Scalars | Gradient statistics | every histogram interval |
-| `model/architecture` | Text | Model description | once |
-| hyperparameters | HParams | Learning rate, batch size, weight decay, clip value, epochs | once |
+| `training/learning_rate` | Scalars | Learning rate of the last step of the epoch | every epoch |
+| `loss_components/si_loss`, `grad_loss`, `smooth_loss`, `point_loss` | Scalars | Unweighted loss terms, mean over the epoch | every epoch |
+| `training/epoch_time_seconds`, `training/images_per_second` | Scalars | Wall time and throughput | every epoch |
+| `loss/val` | Scalars | Combined loss on the validation images | every `val_interval` epochs and after the last epoch |
+| `metrics/abs_rel`, `sq_rel`, `rmse`, `rmse_log`, `log10`, `d1`, `d2`, `d3`, `silog`, `scale_err_log` | Scalars | Depth metrics on the same images | with `loss/val` |
+| `metrics_by_sensor/abs_rel_<sensor>`, `d1_<sensor>` | Scalars | AbsRel and $\delta_1$ per sensor | with `loss/val` |
+| `predictions/sample_i` | Images | Panel: RGB, ground truth, prediction, error map | every `log_image_interval` epochs |
+| `weights/*`, `gradients/*` | Histograms | Per-parameter distributions | every `log_histogram_interval` epochs |
+| `model/architecture` | Text | Model, width, parameter count, input size | once |
+| hyperparameters | HParams | Learning rate, batch size, weight decay, width, epochs, with final AbsRel, RMSE and $\delta_1$ | once, at the end |
 
 The definitions of the losses and metrics are in `documents/algorithms_and_theory.md`.
 
@@ -179,15 +186,17 @@ The definitions of the losses and metrics are in `documents/algorithms_and_theor
 
 ## 6. How I read the plots
 
-**`training/gradient_norm`.** I clip the global gradient norm to 1.0 as proposed by Pascanu et al. [3]. The value is logged after clipping, so it can never exceed the clip value. A curve that sits flat at 1.0 means every step is being clipped, which is what I see in the first epochs. It says nothing about how large the raw gradient was.
+**`training/gradient_norm`.** I clip the global gradient norm to 1.0 as proposed by Pascanu et al. [3]. The value is logged before clipping, so it shows how large the raw gradient was. Values above 1.0 mean that the step was clipped.
 
-**`loss_components/*`.** These are computed on a single training sample at the end of the epoch. They are useful for seeing the relative size of the terms, not as an estimate of the epoch mean. The epoch mean is `loss/train`.
+**`loss_components/*`.** These are the unweighted terms averaged over the epoch. Multiplied by the weights of the config they add up to `loss/train`, so they show which term dominates.
 
-**`loss/train` against `loss/val`.** Validation only runs every `val_interval` epochs, so `loss/val` has far fewer points. The validation images are always the first 500 of the validation loader.
+**`loss/train` against `loss/val`.** Validation only runs every `val_interval` epochs, so `loss/val` has fewer points. Training images are augmented and validation images are not, so the two curves are not measured on the same distribution.
+
+**`metrics/scale_err_log` against `metrics/abs_rel`.** The scale error is the absolute log ratio of the median prediction to the median ground truth. When AbsRel is high and the scale error is high as well, the network has the structure but not the metric scale, which is the quantity the camera input is supposed to help with.
 
 **`weights/*` and `gradients/*`.** I look for layers whose gradient distribution collapses to zero or whose weights stop changing, following the layer-wise activation and gradient analysis of Glorot and Bengio [4].
 
-**`predictions/sample_i`.** Ground truth, prediction and error are each normalised to their own range before colour mapping. The panel shows structure; it cannot be used to judge metric scale.
+**`predictions/sample_i`.** Ground truth and prediction share one colour scale from 0 to the maximum depth of the config, so the panel shows metric scale as well as structure. The error map uses 0 to a quarter of the maximum depth. Pixels without ground truth are black.
 
 ---
 
@@ -254,7 +263,13 @@ print(ea.Tags())
 
 The result contains the scalar tag `test/scalar`, the image tag `test/image`, the histogram tag `test/histogram` and the text summary `test/text/text_summary`; the hyperparameter metric is written to a time-stamped sub-directory, which is how `SummaryWriter.add_hparams` stores it. The decoded image has red 0 on the left and 255 on the right, green 0 at the top and 255 at the bottom, and blue 0 everywhere, so channel order and layout survive the pipe.
 
-**Training run.** A short run of `./build/train` on CPU produced an event file with `batch_loss/train` and `training/gradient_norm` at the expected steps, and the text summary `model/architecture`.
+**Training run.** I ran a debug training on CPU and read the event file back in the same way:
+
+```bash
+./build/train --config configs/train_config_m4pro.yaml --experiment baseline_small --debug --device cpu
+```
+
+The event file in `./runs/baseline_small` contains every scalar tag of Section 5 (`loss/train`, `loss/val` and `metrics/*` at epochs 1 and 2, `batch_loss/train` and `training/gradient_norm` at step 10, and the per-sensor metrics for all four sensors), the eight image tags `predictions/sample_0` to `predictions/sample_7`, and the text summary `model/architecture`.
 
 This test found two defects that I fixed: images whose tag contains a slash were written to a path that does not exist and were dropped, and the image tensor was handed to OpenCV without being made contiguous after the channel permutation.
 

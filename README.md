@@ -1,307 +1,178 @@
-# Camera-Aware Depth Estimation with Reprojection Error
-
-Complete implementation of monocular depth estimation with camera intrinsics integration, reprojection error loss, and TensorBoard monitoring.
-
-## Overview
-
-This project implements camera-aware neural networks for monocular depth estimation using the **SUN RGB-D dataset** (10,335 images). I compare a plain U-Net against networks that receive the camera intrinsics through FiLM layers, per-pixel ray directions and a camera-conditioned spatial transformer. The repository contains the data pipeline, the losses, a trainer for every model family (`bench`), camera-awareness diagnostics and TensorBoard monitoring.
-
-### Key Features
-
-- #### **Back-Projected Point Loss** (3D distance between predicted and ground-truth points, uses the intrinsics)
-- #### **Scale-Invariant Loss** (Eigen et al., NeurIPS 2014)
-- #### **Gradient Matching Loss** (MiDaS, Ranftl et al., TPAMI 2022)
-- #### **Edge-Aware Smoothness** (Monodepth, Godard et al., CVPR 2017)
-- #### **TensorBoard Integration** (scalars, images, histograms, hyperparameters)
-- #### **Camera Intrinsics Integration** (Full 3×3 matrix support)
-- #### **Mac M4 Pro Optimized** (MPS backend, 24GB unified memory)
-- #### **  GPU Optimized** (CUDA backend, batch size 32)
-
-### Stack 
+# Camera-Aware Monocular Depth Estimation
 
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)
-![LibTorch](https://img.shields.io/badge/LibTorch-2.0-red)
-![TensorBoard](https://img.shields.io/badge/TensorBoard-Enabled-orange)
-![CUDA](https://img.shields.io/badge/CUDA-Supported-green)
-![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M4%20Pro-black)
-![OpenCV](https://img.shields.io/badge/OpenCV-4.5+-blue)
-![License](https://img.shields.io/badge/License-Research-lightgrey)
-![Status](https://img.shields.io/badge/Status-Active-success)
+![LibTorch](https://img.shields.io/badge/LibTorch-2.x-red)
+![License](https://img.shields.io/badge/License-MIT-lightgrey)
 
-### Advanced TensorBoard Visualizations (NEW)
+In this repository I study metric monocular depth estimation when the camera changes. An image alone does not determine metric depth: the same picture can come from a close scene and a short focal length or from a far scene and a long one. I therefore give a depth network the camera intrinsics in several ways and measure whether it uses them.
 
-Our enhanced TensorBoard integration provides **research-grade visualizations** with proper event file writing:
+Everything is written in C++17 with LibTorch. The repository contains the data pipeline for SUN RGB-D, four model families, the losses, one training and evaluation engine behind three executables, camera-awareness diagnostics, and TensorBoard logging.
 
-**Real-Time Monitoring**
-- Training/validation loss curves with smooth updates
-- Loss component breakdown (SI, Gradient, Smoothness, Reprojection)
-- Learning rate schedules
-- Batch-level granularity
+## Contents
 
-**Comprehensive Metrics**
-- Absolute relative error (abs_rel)
-- RMSE and RMSE-log
-- Threshold accuracies (δ<1.25, δ<1.5625, δ<1.953125)
-- All metrics tracked per epoch
+1. [Models](#models)
+2. [Installation](#installation)
+3. [Data](#data)
+4. [Training](#training)
+5. [Evaluation](#evaluation)
+6. [Comparing models with bench](#comparing-models-with-bench)
+7. [Tests](#tests)
+8. [Results](#results)
+9. [Repository layout](#repository-layout)
+10. [Documentation](#documentation)
+11. [References](#references)
+12. [License](#license)
 
-**Visual Analysis**
-- RGB input images
-- Ground truth depth maps
-- Predicted depth maps
-- Color-coded error visualizations
-- Side-by-side comparisons
+## Models
 
-**Model Interpretability**
-- Weight distributions (histograms for all layers)
-- Gradient flow analysis (norms, max, min values)
-- Activation statistics
-- Gradient clipping monitoring
+All models are U-Nets with four resolution levels and a bottleneck. They have the same depth and the same channel widths, so a comparison isolates the camera components.
 
-**Hyperparameter Tracking**
-- Experiment configuration logging
-- Hyperparameter comparison across runs
-- Model architecture visualization
-- Training configuration as text
+| Model | Camera input | Parameters at 32 / 64 features |
+|---|---|---|
+| Baseline U-Net | none | 7.76 M / 31.04 M |
+| Intrinsics U-Net | FiLM conditioning on the normalised intrinsics in every block | 8.82 M / 32.85 M |
+| Intrinsics U-Net with attention | as above, plus CBAM in the decoder | 8.83 M / 32.90 M |
+| Geometry-aware network | per-pixel ray directions at the input, FiLM in every block, a ray-conditioned correction layer at every decoder scale, optional CBAM | 9.77 M / 36.59 M |
 
-**Custom Scalar Layouts**
-- Organized multi-panel views
-- Training metrics panel
-- Loss components panel
-- Model statistics panel
-- Automatic layout generation
+```mermaid
+flowchart LR
+    I[RGB image] --> N[U-Net]
+    K[Intrinsics K] --> V[Normalised vector<br/>fx/W, fy/H, cx, cy]
+    K --> R[Ray map<br/>K^-1 u v 1, unit length]
+    V -->|FiLM in every block| N
+    R -->|input channels and<br/>decoder correction layers| N
+    N --> D[Metric depth<br/>0 to 10 m]
+```
 
----
+The loss is a weighted sum of four terms: the scale-invariant log loss, a multi-scale gradient matching loss, an edge-aware smoothness term and a back-projected point loss that uses the intrinsics. `documents/algorithms_and_theory.md` gives the definition, the theory and the source publication of every component.
 
-## Quick Start
+## Installation
 
-### **Mac M4 Pro (One Command)**
+### Requirements
+
+- A C++17 compiler (Clang 11+ or GCC 9+) and CMake 3.14+
+- LibTorch 2.x (the C++ distribution of PyTorch)
+- Eigen 3.4+, OpenCV 4.5+, yaml-cpp, nlohmann-json, cxxopts
+- Python 3 with `torch`, `tensorboard`, `numpy`, `scipy` and `pillow` for TensorBoard logging and for the dataset preparation script
+
+macOS:
+
+```bash
+brew install cmake eigen opencv yaml-cpp nlohmann-json cxxopts
+```
+
+Ubuntu:
+
+```bash
+sudo apt-get install build-essential cmake libeigen3-dev libopencv-dev libyaml-cpp-dev nlohmann-json3-dev libcxxopts-dev
+```
+
+### Build
 
 ```bash
 git clone https://github.com/RyoK3N/Camera-Aware-Monocular-Depth-Estimation.git
 cd Camera-Aware-Monocular-Depth-Estimation
 
-# Fix TensorBoard protobuf issue (first time only)
-pip install "protobuf<4" --force-reinstall
-
-# Start training with TensorBoard
-./scripts/quick_train_m4pro.sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/libtorch
+cmake --build build -j
 ```
 
-**What this does:**
-1. Validates build (builds if needed)
-2. Opens TensorBoard in new terminal
-3. Opens browser to http://localhost:6006
-4. Starts training with MPS backend
-5. Optional live log monitor
+`/path/to/libtorch` is the directory of an unpacked LibTorch archive. With a Python installation of PyTorch the same files are in the `torch` package directory, which `python -c "import torch; print(torch.utils.cmake_prefix_path)"` prints.
 
-### **  GPU (NVIDIA)**
+The build produces `train`, `evaluate`, `bench`, `validate_sunrgbd`, `preprocess_rays` and the three test programs in `build/`. All commands below are run from the repository root.
+
+## Data
+
+I train on SUN RGB-D (10,335 RGB-D images from four sensors, official split 5,285 train / 5,050 test).
+
+1. Download SUNRGBD V1 and the SUNRGBDtoolbox from [rgbd.cs.princeton.edu](https://rgbd.cs.princeton.edu/) and unpack the dataset to `data/sunrgbd/`, so that the sensor directories are `data/sunrgbd/kv1`, `kv2`, `realsense` and `xtion`. `scripts/download_sunrgbd.sh` guides through the download.
+2. Validate the files and write a manifest:
+
+   ```bash
+   ./build/validate_sunrgbd ./data/sunrgbd ./data/sunrgbd_manifest.json
+   ```
+
+3. Add the official split from the toolbox (`allsplit.mat`) to the manifest. This writes `data/manifests/sunrgbd_split.json`, the file that all configurations use:
+
+   ```bash
+   python scripts/prepare_eval_datasets.py sunrgbd --split-mat /path/to/SUNRGBDtoolbox/traintestSUNRGBD/allsplit.mat
+   ```
+
+The same script converts the ScanNet validation frames and the DIODE indoor validation set to the on-disk layout of SUN RGB-D, so that the same loader reads them for cross-dataset evaluation (`python scripts/prepare_eval_datasets.py --help`).
+
+The loader decodes the depth, masks sensor holes, and keeps image, depth and intrinsics consistent through every crop, flip and resize. Ray directions are computed from the final intrinsics of each sample; nothing has to be precomputed.
+
+## Training
+
+`train` reads a YAML configuration. Every key of the files in `configs/` is read by the code and explained in a comment.
 
 ```bash
-# Fix TensorBoard first
-pip install "protobuf<4" --force-reinstall
+# Baseline U-Net with the settings of the file
+./build/train --config configs/train_config_m4pro.yaml
 
-# Start training
-./scripts/quick_train_ .sh
+# A named variant from the `experiments` section of the file
+./build/train --config configs/train_config_m4pro.yaml --experiment geometry_aware_full
+
+# Two epochs on about a hundred images, to check that everything runs
+./build/train --config configs/train_config_m4pro.yaml --debug
+
+# Continue a run
+./build/train --config configs/train_config_m4pro.yaml --resume checkpoints/baseline_unet_m4pro/last.pt
 ```
 
-### **Manual Setup**
+| Configuration | Intended for | Device | Input | Features |
+|---|---|---|---|---|
+| `configs/train_config.yaml` | default | chosen automatically | 240 x 320 | 64 |
+| `configs/train_config_m4pro.yaml` | Apple Silicon | MPS | 240 x 320 | 64 |
+| `configs/train_config_production.yaml` | NVIDIA GPU | CUDA | 480 x 640 | 96 |
 
-**Terminal 1** - TensorBoard:
+The experiments defined in each file are `baseline_small`, `intrinsics_only`, `intrinsics_attention`, `geometry_aware_full`, `ablation_no_pcl`, `ablation_no_attention` and `ablation_rays_only`.
+
+On Apple Silicon I set `PYTORCH_ENABLE_MPS_FALLBACK=1` before starting.
+
+A run writes:
+
+| Path | Content |
+|---|---|
+| `checkpoints/<experiment>/best.pt` | weights with the best validation AbsRel |
+| `checkpoints/<experiment>/last.pt`, `last_optim.pt`, `last_state.json` | last epoch with the optimiser state, for `--resume` |
+| `logs/<experiment>/metrics.csv` | loss terms and validation metrics per epoch |
+| `logs/<experiment>/final_metrics.json` | metrics of the best checkpoint on the whole validation split, overall and per sensor |
+| `runs/<experiment>/` | TensorBoard event files |
+
+TensorBoard logging is on by default (`--tensorboard=false` switches it off). The logger starts `scripts/tensorboard_writer.py` with the interpreter in the environment variable `CAMERA_DEPTH_PYTHON`, or `python` if the variable is not set:
+
 ```bash
+export CAMERA_DEPTH_PYTHON=/path/to/python/with/torch/and/tensorboard
 tensorboard --logdir=./runs --port=6006
 ```
 
-**Terminal 2** - Training:
-```bash
-./build/train --config configs/train_config_m4pro.yaml --tensorboard true
-```
+`documents/tensorboard_complete_guide.md` lists every logged tag.
 
-**Browser**: http://localhost:6006
-
----
-
-## Installation
-
-### Prerequisites
-
-- **C++ Compiler**: GCC 9+ or Clang 11+ with C++17
-- **CMake**: 3.14+
-- **LibTorch**: 2.0+
-- **Eigen**: 3.4+
-- **OpenCV**: 4.5+
-- **Python**: 3.11-3.12 (via conda)
-- **Conda environment**: For TensorBoard and monitoring
-
-### 1. Install System Dependencies
-
-**macOS**:
-```bash
-brew install cmake eigen opencv yaml-cpp
-```
-
-**Linux**:
-```bash
-sudo apt-get install build-essential cmake libeigen3-dev libopencv-dev libyaml-cpp-dev
-```
-
-### 2. Setup Conda Environment
+## Evaluation
 
 ```bash
-# Create environment
-conda create -n depth_training python=3.12 -y
-conda activate depth_training
-
-# Install TensorBoard with compatible protobuf
-conda install -c conda-forge tensorboard -y
-pip install "protobuf<4" --force-reinstall
-
-# Verify
-python -c "import tensorboard; print('TensorBoard:', tensorboard.__version__)"
+./build/evaluate \
+    --checkpoint checkpoints/baseline_unet_m4pro/best.pt \
+    --config configs/train_config_m4pro.yaml \
+    --output results/eval_baseline
 ```
 
-### 3. Download LibTorch
+When the checkpoint was trained with `--experiment NAME`, I pass the same `--experiment NAME` so that the same architecture is built. Further evaluation sets are added with `--eval "scannet=data/manifests/scannet.json:test"`. `--no-diagnostics` skips the camera diagnostics.
 
-```bash
-# CPU version
-wget https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.0.0.zip
-unzip libtorch-macos-arm64-2.0.0.zip
+`evaluate` writes a few qualitative panels (image, ground truth, prediction, error) and `results.json` with AbsRel, SqRel, RMSE, RMSE-log, log10, the three threshold accuracies and SILog, overall and per sensor, together with the scale error and the metrics after median scaling.
 
-# CUDA version (Linux)
-wget https://download.pytorch.org/libtorch/cu118/libtorch-cxx11-abi-shared-with-deps-2.0.0%2Bcu118.zip
-```
+### Camera diagnostics
 
-### 4. Build Project
+Average accuracy on a test set that shares its cameras with the training set says little about whether a network uses the camera. `evaluate` and `bench` therefore run three controlled experiments on 1,000 test images:
 
-```bash
-mkdir build && cd build
-cmake -DCMAKE_PREFIX_PATH=/path/to/libtorch ..
-make train -j8
-```
+- **Zoom.** A centre crop resized back to the input size multiplies the focal length while the metric depth stays the same. A network that relies on apparent object size predicts depths that are too small.
+- **Intrinsics perturbation.** The image is unchanged and the focal length given to the network is scaled. A network that ignores its camera input does not react.
+- **Batch size 1.** The prediction of an image must not depend on the other images of the batch.
 
-## Getting Started
-#### 1. Download SUN RGB-D Dataset
+## Comparing models with bench
 
-**No approval required!** SUN RGB-D is freely available for download.
-
-**Option 1: Official Website (Recommended)**
-1. Visit [https://rgbd.cs.princeton.edu/](https://rgbd.cs.princeton.edu/)
-2. Download SUNRGBD V1 (10,335 images)
-3. Download SUNRGBDtoolbox
-4. Extract to `./data/sunrgbd/`
-
-**Option 2: Automated Script**
-```bash
-bash scripts/download_sunrgbd.sh
-```
-
-The script provides three download methods:
-- Official website download (with instructions)
-- Reorganized version from GitHub (automated)
-- Manual setup (creates directory structure)
-
-#### 2. Validate Dataset
-### 5. Download & Validate Dataset
-
-```bash
-# Download SUN RGB-D dataset (manual download required)
-# Place in: ./data/sunrgbd/
-
-# Validate dataset
-./build/validate_sunrgbd \
-    --data_dir ./data/sunrgbd \
-    --output_manifest ./data/sunrgbd_manifest.json
-
-# Expected: "Valid images: 10335/10335"
-```
-
-This will:
-- Validate all 10,335 RGB-D images
-- Check file completeness across 4 sensor types
-- Verify RGB-depth-intrinsics alignment
-- Validate intrinsic and extrinsic matrices
-- Generate a comprehensive data manifest JSON file
-
-#### 3. Precompute Ray Directions
-
-```bash
-./build/preprocess_rays --data_dir ./data/sunrgbd
-```
-
-## Usage Examples
-
-### Data Loading
-
-```cpp
-#include "sunrgbd_loader.h"
-
-using namespace camera_aware_depth;
-
-// Create data loader
-auto loader = std::make_shared<SunRGBDLoader>(
-    "./data/sunrgbd",                    // data directory
-    "./data/sunrgbd_manifest.json",      // manifest path
-    "train"                              // split (train or test)
-);
-
-// Filter by sensor type (optional)
-loader->filterBySensorType({"kv1", "kv2"});  // Use only Kinect v1 and v2
-
-// Enable augmentation
-AugmentationConfig aug_config;
-aug_config.enable_random_crop = true;
-aug_config.enable_horizontal_flip = true;
-aug_config.enable_color_jitter = true;
-loader->enableAugmentation(aug_config);
-
-// Set target dimensions
-loader->setTargetDimensions(240, 320);
-
-// Load a sample
-SunRGBDSample sample = loader->getSample(0);
-std::cout << "RGB shape: " << sample.rgb.sizes() << std::endl;
-std::cout << "Depth shape: " << sample.depth.sizes() << std::endl;
-std::cout << "Sensor type: " << sample.sensor_type << std::endl;
-std::cout << "Scene type: " << sample.scene_type << std::endl;
-```
-
-### Ray Direction Computation
-
-```cpp
-#include "ray_direction_computer.h"
-
-using namespace camera_aware_depth;
-
-// Load camera intrinsics
-Eigen::Matrix3f K = RayDirectionComputer::loadIntrinsics("intrinsic.txt");
-
-// Compute ray directions
-RayDirectionComputer computer;
-Eigen::MatrixXf rays = computer.computeRayDirections(K, 480, 640);
-
-// Save to file
-computer.saveRayDirections(rays, 480, 640, "rays.bin");
-```
-
-## Configuration
-
-Edit `configs/data_config.yaml` to customize:
-- Target image dimensions
-- Data augmentation parameters
-- Batch size and dataloader settings
-- File formats and paths
-
-## Testing
-
-Run the tests from the repository root:
-```bash
-./build/test_models                               # layers, models, losses, gradient flow (12 tests)
-./build/test_dataloader                           # loads samples from ./data/sunrgbd
-./build/test_tensorboard_logger ./runs/logger_test  # logger round trip, needs python with torch + tensorboard
-```
-
-## Training and Evaluating All Models
-
-`bench` trains and evaluates every architecture on CPU, CUDA or MPS with the official SUN RGB-D split:
+`bench` runs the same engine as `train` from the command line, without a configuration file, and writes everything into one directory. I use it for quick comparisons.
 
 ```bash
 ./build/bench --model intrinsics --features 32 --epochs 16 --device mps \
@@ -310,523 +181,91 @@ Run the tests from the repository root:
     --out results/intrinsics
 ```
 
-`--model` is one of `baseline`, `intrinsics`, `intrinsics_att`, `geometry_light`, `geometry`, `geometry_nopcl`. The run writes `train_log.csv`, `model.pt` and `results.json` (overall and per-sensor metrics plus the camera diagnostics) to the output directory. On Apple Silicon I set `PYTORCH_ENABLE_MPS_FALLBACK=1`.
+`--model` is one of `baseline`, `intrinsics`, `intrinsics_att`, `geometry`, `geometry_nopcl`, `geometry_noatt` and `geometry_rays`. The run writes `train_log.csv`, `best.pt`, `last.pt`, `model.pt` and `results.json` (overall and per-sensor metrics plus the camera diagnostics). `./build/bench --help` lists all options.
+
+## Tests
+
+```bash
+./build/test_models                                  # layers, models, losses, gradient flow (18 tests)
+./build/test_dataloader                              # split, depth decoding, intrinsics under resize, crop and flip
+./build/test_tensorboard_logger ./runs/logger_test   # logger round trip; needs CAMERA_DEPTH_PYTHON
+```
+
+`test_dataloader` needs the dataset and `data/manifests/sunrgbd_split.json`.
 
 ## Results
 
-Results will be saved in the `results/` directory:
-- `results/quantitative_results.csv`: Numerical metrics
-- `results/visualizations/`: Visual comparisons
-- `results/tables/`: LaTeX tables for paper
+I have not yet run a full-length training with the current code. The numbers below come from short comparison runs made to check that every model family trains and behaves sensibly, and they should be read as a sanity check, not as final results. Numbers produced before the fixes in this branch are not comparable and are no longer quoted.
+
+Setup: 32 base features, 240x320 input, batch size 16, 4 epochs (1,320 steps) on the official training split with augmentation, evaluated on all 5,050 official test images. One seed per model, except the rays-only variant, for which I ran two.
+
+| Model (`bench --model`) | Params (M) | AbsRel | RMSE (m) | δ<1.25 | SILog | AbsRel, median-scaled | Train img/s |
+|---|---|---|---|---|---|---|---|
+| `intrinsics` | 8.82 | 0.316 | 0.857 | 0.485 | 26.9 | 0.247 | 35.9 |
+| `geometry_rays`, seed 42 | 8.82 | 0.336 | 0.868 | 0.476 | 27.1 | 0.248 | 34.6 |
+| `geometry_rays`, seed 43 | 8.82 | 0.315 | 0.859 | 0.470 | 26.7 | 0.244 | 35.6 |
+| `geometry_nopcl` | 8.88 | 0.353 | 0.884 | 0.471 | 27.3 | 0.243 | 29.5 |
+| `geometry_noatt` | 9.71 | 0.341 | 0.850 | 0.486 | 26.2 | 0.229 | 24.2 |
+| `geometry` | 9.77 | 0.384 | 0.912 | 0.464 | 27.3 | 0.241 | 21.0 |
+
+How I read this:
+
+- The two seeds of the same model differ by 0.02 in AbsRel, so differences of that size between models mean nothing at this training length. Only the full model's AbsRel (0.384) stands clearly outside that range, and its median-scaled error is no worse than the others, so the gap is in absolute scale, which is still converging after four epochs.
+- The variant with the ray-conditioned correction layers and without attention has the lowest scale-invariant errors (SILog and median-scaled AbsRel). With one seed this is a hint, not a result.
+- The attention and correction layers cost throughput: the full model trains at 21 images per second against 35 for the FiLM-only models.
+- Predictions with batch size 1 are identical to batched predictions for every model.
+- All models react to the intrinsics they are given: scaling the focal length fed to the network up or down moves the predicted depth in the same direction.
+
+Limits of these numbers: the runs are short, mostly single-seed, and no baseline without intrinsics was included in this comparison. Per-epoch validation uses a subset of the test split, and `train` by default also selects its best checkpoint on the test split (`val_split: "test"`), since SUN RGB-D has no official validation split. Numbers reported from a checkpoint selected that way are optimistic; for a result meant for publication I would hold out part of the training split for selection.
+
+The full per-sensor metrics and camera diagnostics of each run are written to `results.json` in the run's output directory.
+
+## Repository layout
+
+```
+.
+├── CMakeLists.txt
+├── configs/                      # YAML configurations for train and evaluate
+├── documents/
+│   ├── algorithms_and_theory.md
+│   └── tensorboard_complete_guide.md
+├── scripts/                      # dataset preparation, TensorBoard writer, launch helpers
+├── src/
+│   ├── data/                     # SUN RGB-D loader with augmentation
+│   ├── layers/                   # camera helpers, FiLM, CBAM, perspective correction, output prior
+│   ├── loss/                     # the four loss terms and their combination
+│   ├── models/                   # baseline, intrinsics-conditioned and geometry-aware networks
+│   ├── preprocessing/            # ray direction tool
+│   ├── training/                 # shared engine, configuration reader, train and bench programs, TensorBoard logger
+│   └── evaluation/               # evaluate program
+└── tests/
+```
+
+`scripts/README.md` describes the helper scripts.
 
 ## Documentation
 
-- **Algorithms & Theory**: `documents/algorithms_and_theory.md` describes every implemented algorithm, its theory and its source publication
-- **TensorBoard Guide**: `documents/tensorboard_complete_guide.md` describes the logging pipeline, the logged tags and how I verified them
-
-## Contributing
-
-This is a research project. For questions or suggestions, please open an issue.
-
-## Dataset Information
-
-### SUN RGB-D V1
-
-- **Total Images**: 10,335 RGB-D pairs
-- **Sources**:
-  - NYU Depth v2 (indoor scenes)
-  - Berkeley B3DO (indoor scenes)
-  - SUN3D (indoor scenes)
-- **Sensors**: 4 types
-  - Kinect v1 (2,003 images, 561×427)
-  - Kinect v2 (3,784 images, 730×530)
-  - Intel RealSense (1,159 images, 681×531)
-  - Asus Xtion (3,389 images, 591×441)
-- **Resolution**: Varies by sensor, as listed above
-- **Official Split**: 5,285 train / 5,050 test
-- **License**: Free for research use
-
-### Citations
-
-If you use this dataset, please cite:
-
-```bibtex
-@inproceedings{song2015sun,
-  title={SUN RGB-D: A RGB-D scene understanding benchmark suite},
-  author={Song, Shuran and Lichtenberg, Samuel P and Xiao, Jianxiong},
-  booktitle={CVPR},
-  year={2015}
-}
-
-@inproceedings{silberman2012indoor,
-  title={Indoor segmentation and support inference from rgbd images},
-  author={Silberman, Nathan and Hoiem, Derek and Kohli, Pushmeet and Fergus, Rob},
-  booktitle={ECCV},
-  year={2012}
-}
-
-@inproceedings{janoch2011category,
-  title={A category-level 3-d object dataset: Putting the kinect to work},
-  author={Janoch, Allison and Karayev, Sergey and Jia, Yangqing and Barron, Jonathan T and Fritz, Mario and Saenko, Kate and Darrell, Trevor},
-  booktitle={ICCV Workshop},
-  year={2011}
-}
-
-@inproceedings{xiao2013sun3d,
-  title={SUN3D: A database of big spaces reconstructed using SfM and object labels},
-  author={Xiao, Jianxiong and Owens, Andrew and Torralba, Antonio},
-  booktitle={ICCV},
-  year={2013}
-}
-```
+- `documents/algorithms_and_theory.md`: every implemented algorithm with its theory, its source publication, and how I verified it.
+- `documents/tensorboard_complete_guide.md`: the logging pipeline, the logged tags and their verification.
 
 ## References
 
-- **SUN RGB-D Dataset**: [https://rgbd.cs.princeton.edu/](https://rgbd.cs.princeton.edu/)
-- **PyTorch C++ Frontend**: [https://pytorch.org/cppdocs/](https://pytorch.org/cppdocs/)
-- **Eigen Library**: [https://eigen.tuxfamily.org/](https://eigen.tuxfamily.org/)
+The dataset:
+
+- S. Song, S. P. Lichtenberg, J. Xiao. SUN RGB-D: A RGB-D scene understanding benchmark suite. *IEEE Conference on Computer Vision and Pattern Recognition (CVPR)*, 2015.
+
+The methods this code builds on:
+
+- D. Eigen, C. Puhrsch, R. Fergus. Depth map prediction from a single image using a multi-scale deep network. *NeurIPS*, 2014.
+- O. Ronneberger, P. Fischer, T. Brox. U-Net: Convolutional networks for biomedical image segmentation. *MICCAI*, 2015.
+- E. Perez, F. Strub, H. de Vries, V. Dumoulin, A. Courville. FiLM: Visual reasoning with a general conditioning layer. *AAAI*, 2018.
+- J. M. Fácil, B. Ummenhofer, H. Zhou, L. Montesano, T. Brox, J. Civera. CAM-Convs: Camera-aware multi-scale convolutions for single-view depth. *CVPR*, 2019.
+- S. Woo, J. Park, J.-Y. Lee, I. S. Kweon. CBAM: Convolutional block attention module. *ECCV*, 2018.
+- R. Ranftl, K. Lasinger, D. Hafner, K. Schindler, V. Koltun. Towards robust monocular depth estimation: Mixing datasets for zero-shot cross-dataset transfer. *IEEE TPAMI*, 2022.
+- C. Godard, O. Mac Aodha, G. J. Brostow. Unsupervised monocular depth estimation with left-right consistency. *CVPR*, 2017.
+
+The complete list is in `documents/algorithms_and_theory.md`.
 
 ## License
 
-This project is for research purposes only.
-
-## Acknowledgments
-
-- The SUN RGB-D authors for providing the dataset
-- PyTorch team for LibTorch C++ frontend
-- Eigen and OpenCV communities
-
----
----
-
-## TensorBoard Setup (IMPORTANT)
-
-### Fix Protobuf Compatibility Issue
-
-TensorBoard 2.20.0 requires protobuf < 4.0. Fix this:
-
-```bash
-# Activate conda environment
-conda activate synexian  # or your environment name
-
-# Downgrade protobuf
-pip install "protobuf<4" --force-reinstall
-
-# Verify TensorBoard works
-python -c "import tensorboard; print('Version:', tensorboard.__version__)"
-tensorboard --logdir=./runs --port=6006
-```
-
-### Common TensorBoard Issues
-
-**Issue**: "MessageFactory' object has no attribute 'GetPrototype'"
-**Fix**: `pip install "protobuf<4" --force-reinstall`
-
-**Issue**: "This site can't be reached at port 6006"
-**Fix**: TensorBoard not running. Start with: `tensorboard --logdir=./runs --port=6006`
-
-**Issue**: Using wrong Python (3.14 instead of 3.12)
-**Fix**: Use `python` (not `python3`) in conda environment
-
----
-
-## Training Configurations
-
-### Mac M4 Pro Configuration
-
-**File**: `configs/train_config_m4pro.yaml`
-
-**Specs**:
-- Batch size: 16
-- Image size: 240×320
-- Device: the `train` executable runs this config on CPU (about 3 images/s measured); `bench --device mps` uses the Apple GPU (about 8 min/epoch at 64 features, see Performance Benchmarks)
-
-**Usage**:
-```bash
-./scripts/quick_train_m4pro.sh
-```
-
-###   GPU Configuration
-
-**File**: `configs/train_config_ .yaml`
-
-**Specs**:
-- Device: CUDA
-- Batch size: 32
-- Image size: 480×640
-- Memory: ~30-35 GB VRAM
-- Workers: 16
-- Expected: ~2-3 min/epoch, ~5-7.5 hours total (150 epochs)
-
-**Usage**:
-```bash
-./scripts/quick_train_ .sh
-```
-
----
-
-## Loss Functions
-
-### Combined Loss Formula
-
-```
-Total Loss = 1.0 * L_si + 0.1 * L_grad + 0.001 * L_smooth + 0.01 * L_reproj
-```
-
-### 1. Scale-Invariant Loss (L_si)
-- **Purpose**: Main depth accuracy, invariant to scale shifts
-- **Reference**: Eigen et al., NeurIPS 2014
-
-### 2. Gradient Matching Loss (L_grad)
-- **Purpose**: Preserves edge sharpness and structure
-- **Reference**: MiDaS, Ranftl et al., TPAMI 2022
-
-### 3. Edge-Aware Smoothness (L_smooth)
-- **Purpose**: Smooth predictions while respecting edges
-- **Reference**: Monodepth, Godard et al., CVPR 2017
-
-### 4. Back-Projected Point Loss (L_reproj)
-- **Purpose**: Supervise depth in 3D using the camera intrinsics
-- **Method**: Back-projects prediction and ground truth with K and averages the Euclidean distance between corresponding points. This equals an L1 depth loss weighted by the ray length of each pixel.
-- **Related work**: Yin et al., "Enforcing Geometric Constraints of Virtual Normal for Depth Prediction", ICCV 2019
-
----
-
-## TensorBoard Monitoring (Enhanced)
-
-### What You'll See in TensorBoard
-
-Our enhanced TensorBoard integration writes **proper event files** for full TensorBoard functionality:
-
-#### **SCALARS Tab** - Real-Time Plots
-
-**Training Progress:**
-- `loss/train` - Training loss (per epoch)
-- `loss/val` - Validation loss (every 10 epochs)
-- `batch_loss/train` - Batch-level training loss (granular monitoring)
-- `training/learning_rate` - Learning rate schedule
-- `training/epoch_time_seconds` - Time per epoch
-- `training/total_time_seconds` - Cumulative training time
-
-**Loss Components** (Research Analysis):
-- `loss_components/si_loss` - Scale-invariant component
-- `loss_components/grad_loss` - Gradient matching component
-- `loss_components/smooth_loss` - Edge-aware smoothness component
-- `loss_components/reproj_loss` - **Reprojection error (NEW - geometric consistency)**
-
-**Validation Metrics** (Depth Estimation Quality):
-- `metrics/abs_rel` - Absolute relative error
-- `metrics/sq_rel` - Squared relative error
-- `metrics/rmse` - Root mean squared error
-- `metrics/rmse_log` - RMSE in log space
-- `metrics/a1` - Threshold accuracy δ<1.25 (primary metric)
-- `metrics/a2` - Threshold accuracy δ<1.5625
-- `metrics/a3` - Threshold accuracy δ<1.953125
-
-**Gradient Flow Analysis** (Model Health):
-- `training/gradient_norm` - Global gradient norm (detect vanishing/exploding)
-- `gradients/norm` - Layer-wise gradient norms
-- `gradients/max` - Maximum gradient value
-- `gradients/min` - Minimum gradient value
-
-#### **IMAGES Tab** - Visual Results
-
-**Prediction Visualizations** (Updated every epoch):
-- `predictions/sample_0` through `predictions/sample_7`
-- Each image shows: **RGB | Ground Truth | Predicted | Error Map**
-- Color-coded error visualization (hot colors = high error)
-- Automatic normalization and scaling
-
-#### **📈 HISTOGRAMS Tab** - Model Internals
-
-**Weight Distributions** (Every 5 epochs):
-- `weights/encoder.*/weight` - Encoder layer weights
-- `weights/decoder.*/weight` - Decoder layer weights
-- `weights/bottleneck.*/weight` - Bottleneck weights
-- Tracks weight distribution shifts over training
-
-**Gradient Distributions** (Every 5 epochs):
-- `gradients/encoder.*/weight` - Encoder layer gradients
-- `gradients/decoder.*/weight` - Decoder layer gradients
-- Identifies vanishing or exploding gradients
-- Helps diagnose training instabilities
-
-#### **TEXT Tab** - Experiment Documentation
-
-**Model Architecture:**
-- Total parameters count
-- Trainable parameters count
-- Model configuration
-
-**Hyperparameters:**
-- Learning rate, batch size, weight decay
-- Loss weights (SI, Grad, Smooth, Reproj)
-- Number of epochs, gradient clipping
-
-#### ** HPARAMS Tab** - Experiment Comparison
-
-Compare multiple training runs by hyperparameters:
-- Learning rate vs final loss
-- Batch size vs convergence speed
-- Loss weight combinations vs metrics
-- Parallel coordinate plots for multi-dimensional analysis
-
-### How to Access
-
-1. **Start TensorBoard:**
-   ```bash
-   tensorboard --logdir=./runs --port=6006
-   ```
-
-2. **Open Browser:**
-   Navigate to http://localhost:6006
-
-3. **Select Your Experiment:**
-   Choose from dropdown: `baseline_unet_m4pro`, etc.
-
-4. **Explore Tabs:**
-   - Start with **SCALARS** for training progress
-   - Check **IMAGES** to see predictions
-   - Use **HISTOGRAMS** to diagnose model behavior
-   - Review **HPARAMS** to compare experiments
-
-### TensorBoard Tips
-
- **Auto-Refresh**: TensorBoard updates every 30 seconds automatically
- **Pin Charts**: Click pushpin icon to keep important charts visible
- **Smoothing**: Adjust smoothing slider (default 0.6) to reduce noise
- **Settings**: Gear icon for chart options, axis scales, and display preferences
- **Zoom**: Click and drag on charts to zoom into specific training regions
- **Download Data**: Download button to export charts as SVG or data as CSV
-
----
-
-##  Available Scripts
-
-### Training Scripts
-
-| Script | Purpose |
-|--------|---------|
-| `quick_train_m4pro.sh` | One-click Mac M4 Pro training |
-| `quick_train_ .sh` | One-click   GPU training |
-| `train_with_monitoring.sh` | Flexible orchestration (any config) |
-
-### Monitoring Scripts
-
-| Script | Purpose |
-|--------|---------|
-| `start_tensorboard.sh` | Launch TensorBoard only |
-| `watch_training.sh` | Real-time log monitoring |
-| `launch_tensorboard.py` | Python TensorBoard launcher |
-| `monitor_training.py` | Advanced Python monitor with dashboard |
-
-### Example Usage
-
-```bash
-# One-click training
-./scripts/quick_train_m4pro.sh
-
-# Custom config
-./scripts/train_with_monitoring.sh configs/train_config.yaml 6006
-
-# Just TensorBoard
-./scripts/start_tensorboard.sh 6006
-
-# Just log monitoring
-./scripts/watch_training.sh
-
-# Dashboard mode
-python scripts/monitor_training.py --dashboard --refresh 5
-```
-
-**Full documentation**: See `scripts/README.md`
-
----
-
-##  Validation Metrics
-
-| Metric | Formula | Best Value | Typical Good Value |
-|--------|---------|------------|-------------------|
-| abs_rel | `Σ\|d - d*\| / d*` | Lower | < 0.15 |
-| rmse | `sqrt(Σ(d - d*)²)` | Lower | < 0.5m |
-| δ<1.25 (a1) | `% where max(d/d*, d*/d) < 1.25` | Higher | > 80% |
-
----
-
-## Troubleshooting
-
-### TensorBoard Errors
-
-**Error**: AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'
-```bash
-pip install "protobuf<4" --force-reinstall
-```
-
-**Error**: "This site can't be reached" at port 6006
-```bash
-# Check if TensorBoard is running
-ps aux | grep tensorboard
-
-# Start TensorBoard
-tensorboard --logdir=./runs --port=6006
-```
-
-**Error**: Using wrong Python version
-```bash
-# Check conda environment
-echo $CONDA_DEFAULT_ENV  # Should show your env name
-
-# Use 'python', not 'python3'
-which python  # Should point to conda env
-```
-
-### Build Errors
-
-**Error**: Cannot find LibTorch
-```bash
-export CMAKE_PREFIX_PATH=/path/to/libtorch
-cmake ..
-```
-
-**Error**: yaml-cpp not found
-```bash
-# macOS
-brew install yaml-cpp
-
-# Linux
-sudo apt-get install libyaml-cpp-dev
-```
-
-### Training Errors
-
-**Error**: Out of memory
-```yaml
-# Reduce batch size in config
-training:
-  batch_size: 8  # or 4
-```
-
-**Error**: Dataset not found
-```bash
-# Validate dataset first
-./build/validate_sunrgbd --data_dir ./data/sunrgbd --output_manifest ./data/sunrgbd_manifest.json
-```
-
----
-
-## Project Structure
-
-```
-Camera Matrix/
-├── src/
-│   ├── models/              # Neural network architectures
-│   │   ├── baseline_unet.h  # U-Net baseline (31M params)
-│   │   └── ...
-│   ├── loss/
-│   │   └── depth_loss.h     # All loss functions (includes reprojection)
-│   ├── data/
-│   │   └── sunrgbd_loader.h # Dataset loader with camera intrinsics
-│   ├── training/
-│   │   ├── tensorboard_trainer.h  # TensorBoard integration
-│   │   └──  _trainer.h   #   training
-│   ├── evaluation/
-│   │   └── depth_metrics.h  # Validation metrics
-│   └── visualization/
-│       └── depth_viz.h      # Depth visualization utilities
-├── configs/
-│   ├── train_config_m4pro.yaml      # Mac M4 Pro config
-│   ├── train_config_ .yaml #   GPU config
-│   └── train_config.yaml            # Standard config
-├── scripts/
-│   ├── quick_train_m4pro.sh         # One-click Mac training
-│   ├── quick_train_ .sh    # One-click   training
-│   ├── start_tensorboard.sh         # TensorBoard launcher
-│   ├── watch_training.sh            # Log monitor
-│   ├── launch_tensorboard.py        # Python TB launcher
-│   ├── monitor_training.py          # Python monitor
-│   ├── fix_protobuf.sh              # Fix TensorBoard protobuf issue
-│   └── README.md                    # Scripts documentation
-├── data/
-│   └── sunrgbd/              # SUN RGB-D dataset (10,335 images)
-├── build/                    # Build directory
-├── checkpoints/              # Model checkpoints
-├── logs/                     # Training logs
-└── runs/                     # TensorBoard logs
-```
-
----
-
-## Research References
-
-### Papers Implemented
-
-1. **Eigen et al.** (2014): "Depth Map Prediction from a Single Image using a Multi-Scale Deep Network", NeurIPS
-2. **Godard et al.** (2017): "Unsupervised Monocular Depth Estimation with Left-Right Consistency", CVPR
-3. **Ranftl et al.** (2022): "Towards Robust Monocular Depth Estimation: Mixing Datasets for Zero-shot Cross-dataset Transfer", TPAMI
-4. **Perez et al.** (2018): "FiLM: Visual Reasoning with a General Conditioning Layer", AAAI
-5. **Woo et al.** (2018): "CBAM: Convolutional Block Attention Module", ECCV
-6. **Jaderberg et al.** (2015): "Spatial Transformer Networks", NeurIPS
-7. **Ronneberger et al.** (2015): "U-Net: Convolutional Networks for Biomedical Image Segmentation", MICCAI
-
-The full reference list is in `documents/algorithms_and_theory.md`.
-
----
-
-## Performance Benchmarks
-
-Throughput I measured on a Mac M4 Pro with the MPS backend, batch size 16, input 240×320, training (forward and backward):
-
-| Model | Width | Parameters | Throughput | Time per epoch (5,285 images) |
-|-------|-------|------------|------------|-------------------------------|
-| Baseline U-Net | 64 | 31.0 M | 11 images/s | about 8 min |
-| Intrinsics U-Net | 64 | 32.9 M | 11 images/s | about 8 min |
-| Geometry-aware (full) | 64 | 129.1 M | 8 images/s | about 11 min |
-| Baseline U-Net | 32 | 7.8 M | 36 images/s | about 2.4 min |
-| Geometry-aware (light) | 32 | 9.0 M | 28 images/s | about 3.1 min |
-| Geometry-aware (full) | 32 | 33.5 M | 25 images/s | about 3.5 min |
-
-The `train` executable does not use MPS and ran at about 3 images/s on the CPU of the same machine.
-
----
-
-## License
-
-This project is for research and educational purposes.
-
----
-
-## Support
-
-- **Scripts Documentation**: `scripts/README.md`
-- **TensorBoard Issues**: Run `./scripts/fix_protobuf.sh`
-- **Dataset Issues**: Run `./build/validate_sunrgbd`
-- **Build Issues**: Check `CMakeLists.txt` and library paths
-
----
-
-## Quick Command Reference
-
-```bash
-# Fix TensorBoard
-pip install "protobuf<4" --force-reinstall
-
-# Start training (Mac M4 Pro)
-./scripts/quick_train_m4pro.sh
-
-# Start training ( )
-./scripts/quick_train_ .sh
-
-# Start TensorBoard only
-tensorboard --logdir=./runs --port=6006
-
-# Monitor logs
-./scripts/watch_training.sh
-
-# Validate dataset
-./build/validate_sunrgbd --data_dir ./data/sunrgbd --output_manifest ./data/sunrgbd_manifest.json
-
-# Build project
-cd build && cmake .. && make train -j8
-```
-
-
+MIT, see `LICENSE`.
