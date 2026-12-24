@@ -16,7 +16,8 @@ Every path in this document is relative to the repository root.
 8. [Optimisation](#8-optimisation)
 9. [Evaluation metrics](#9-evaluation-metrics)
 10. [Camera-awareness diagnostics](#10-camera-awareness-diagnostics)
-11. [References](#11-references)
+11. [Inference and visualisation](#11-inference-and-visualisation)
+12. [References](#12-references)
 
 ---
 
@@ -29,12 +30,13 @@ The problem I study is metric monocular depth estimation when the camera changes
 | Pinhole back-projection and ray directions | `src/layers/camera_utils.h`, `src/preprocessing/ray_direction_computer.cpp` | `tests/test_dataloader.cpp`: rays equal $K^{-1}[u, v, 1]^\top$ for the final intrinsics and have unit norm; `tests/test_models.cpp`: downsampled rays match the rays of the block centres |
 | SUN RGB-D loading, depth decoding, split | `src/data/sunrgbd_loader.cpp` | `tests/test_dataloader.cpp` (split sizes 5,285 / 5,050, no overlap, plausible depth); audit of all 10,335 images (Section 4.2) |
 | Resize, crop and flip with matching intrinsics | `src/data/sunrgbd_loader.cpp` | `tests/test_dataloader.cpp`; comparison of loader outputs with the raw files (Section 4.5) |
-| FiLM, CBAM, perspective correction layer | `src/layers/` | `tests/test_models.cpp` (shape, identity initialisation, finite outputs, batch-size independence) |
+| FiLM, CBAM, perspective correction layer | `src/layers/` | `tests/test_models.cpp` (shape, identity initialisation, gradients at the zero-initialised layers, batch-size independence, ray dependence of the correction layer) |
 | Baseline, intrinsics-conditioned and geometry-aware networks | `src/models/` | `tests/test_models.cpp` (forward and backward pass, initial depth prior) and end-to-end training with `bench` |
 | Losses | `src/loss/depth_loss.h` | `tests/test_models.cpp` (masking, point loss against an explicit back-projection); components logged during training |
+| Inference on image files, point clouds, component figures | `src/inference/`, `src/visualization/` | `tests/test_visualization.cpp` (back-projection against $K$, depth file round trip, recording does not change the prediction); the image-file path reproduces the prediction of the dataset path on the same image |
 | Training loop, metrics and diagnostics | `src/training/depth_engine.h` | Shared by `train`, `bench` and `evaluate`, so all three measure in the same way; the batch-size-one diagnostic reproduces the batched result |
 
-All 18 tests in `tests/test_models.cpp` and all checks in `tests/test_dataloader.cpp` pass.
+All 18 tests in `tests/test_models.cpp` and all checks in `tests/test_dataloader.cpp` and `tests/test_visualization.cpp` pass.
 
 ---
 
@@ -241,43 +243,57 @@ Two properties of my implementation are worth knowing:
 
 ### 5.3 Convolutional Block Attention Module (CBAM)
 
-CBAM [9] refines a feature map with a channel attention followed by a spatial attention (`src/layers/spatial_attention.h`):
+CBAM [9] refines a feature map with a channel attention followed by a spatial attention (`src/layers/spatial_attention.h`). Both are computed from pooled statistics of the feature map:
 
 $$
-\mathbf{M}_c = \sigma\big(\text{MLP}(\text{AvgPool}(\mathbf{F})) + \text{MLP}(\text{MaxPool}(\mathbf{F}))\big), \qquad \mathbf{F}' = \mathbf{M}_c \odot \mathbf{F},
+\mathbf{z}_c = \text{MLP}(\text{AvgPool}(\mathbf{F})) + \text{MLP}(\text{MaxPool}(\mathbf{F})), \qquad
+\mathbf{z}_s = \text{Conv}_{7 \times 7}([\text{mean}_c(\mathbf{F}');\ \text{max}_c(\mathbf{F}')]).
 $$
 
+The shared MLP reduces the channels by a factor of 16. In the original module the gates are $\sigma(\mathbf{z})$, which lie in $(0, 1)$ and can only attenuate. Woo et al. place the module inside a residual branch, where the identity path is untouched. My U-Net has no residual branches. A sigmoid gate on the main path starts by scaling every feature map by about 0.25 (two gates near 0.5), and the last decoder block feeds the depth head directly, with no normalisation layer in between.
+
+I therefore use the residual attention form of Wang et al. [23], $\mathbf{F}' = (1 + \mathbf{M}) \odot \mathbf{F}$, with a zero-centred mask $\mathbf{M} = \tanh(\mathbf{z} / 2) \in (-1, 1)$. Because $1 + \tanh(z / 2) = 2 \sigma(z)$, the gates are
+
 $$
-\mathbf{M}_s = \sigma\big(\text{Conv}_{7 \times 7}([\text{mean}_c(\mathbf{F}');\ \text{max}_c(\mathbf{F}')])\big), \qquad \mathbf{F}'' = \mathbf{M}_s \odot \mathbf{F}'.
+\mathbf{g}_c = 2 \sigma(\mathbf{z}_c), \quad \mathbf{F}' = \mathbf{g}_c \odot \mathbf{F}, \qquad
+\mathbf{g}_s = 2 \sigma(\mathbf{z}_s), \quad \mathbf{F}'' = \mathbf{g}_s \odot \mathbf{F}',
 $$
 
-The shared MLP reduces the channels by a factor of 16. CBAM does not receive the camera; it is a generic refinement module, and I can switch it off to measure the camera components alone (Section 6.3).
+with values in $(0, 2)$. The last layer that produces each $\mathbf{z}$ is initialised to zero, so both gates are exactly 1 and the module is the identity at initialisation, like FiLM and the perspective correction layer. A gate can amplify as well as attenuate. Starting every optional component at the identity also means that all variants of Section 6 start from the same function.
+
+CBAM does not receive the camera; it is a generic refinement module, and I can switch it off to measure the camera components alone (Section 6.3).
 
 ### 5.4 Perspective Correction Layer (PCL)
 
-The PCL in `src/layers/pcl_layer.h` is a residual block [10] that corrects a feature map with the viewing ray of every feature cell:
+The PCL in `src/layers/pcl_layer.h` applies a per-pixel scale and shift to a feature map. The coefficients are a function of the viewing ray of each feature cell and of nothing else:
 
 $$
-\mathbf{F}' = \mathbf{F} + W_2\, \text{ReLU}\big(\text{BN}(W_1 [\mathbf{F};\ \mathbf{R}])\big).
+\mathbf{h} = \text{ReLU}\big(W_2\, \text{ReLU}(W_1 \mathbf{R})\big), \qquad
+\boldsymbol{\gamma} = W_\gamma \mathbf{h}, \quad \boldsymbol{\beta} = W_\beta \mathbf{h}, \qquad
+\mathbf{F}' = \mathbf{F} + \boldsymbol{\gamma} \odot \mathbf{F} + \boldsymbol{\beta}.
 $$
 
-$\mathbf{R}$ is the ray map at the resolution of $\mathbf{F}$ (Section 3), $W_1$ is a 3 x 3 convolution over the concatenation of features and rays, and $W_2$ is a 1 x 1 convolution. $W_2$ is initialised to zero, so the layer is the identity at initialisation and learns its correction during training.
+$\mathbf{R}$ is the ray map at the resolution of $\mathbf{F}$ (Section 3). All four convolutions are 1 x 1, with 64 hidden channels, so the coefficients of a cell depend only on the ray of that cell. $W_\gamma$ and $W_\beta$ are initialised to zero, so the layer is the identity at initialisation; the residual form follows He et al. [10]. There is no normalisation layer, so the output of an image does not depend on the other images of the batch.
 
 ```mermaid
 flowchart LR
-    F[Features B x C x h x w] --> CAT[Concatenate]
     R[Ray map B x 3 x H x W] --> DS[Rays of the cell centres<br/>B x 3 x h x w]
-    DS --> CAT
-    CAT --> C1[Conv 3 x 3, BN, ReLU]
-    C1 --> C2[Conv 1 x 1<br/>zero initialised]
-    F --> ADD((+))
-    C2 --> ADD
+    DS --> M[Conv 1 x 1, ReLU<br/>Conv 1 x 1, ReLU]
+    M --> G[gamma: Conv 1 x 1<br/>zero initialised]
+    M --> B[beta: Conv 1 x 1<br/>zero initialised]
+    F[Features B x C x h x w] --> MUL((x))
+    G --> MUL
+    MUL --> ADD((+))
+    B --> ADD
+    F --> ADD
     ADD --> O[Corrected features]
 ```
 
-Feeding per-pixel camera maps to the decoder at every scale follows CAM-Convs [2]. Concatenating coordinate channels to the input of a convolution follows CoordConv [20].
+**Why a scale and a shift per ray.** The depth along the optical axis and the distance along the ray differ by the factor $r_z$ of the ray (Section 2.2), and the image size of an object depends on where in the image it is seen. Both effects depend on the ray of the pixel and act on a feature as a scale or, in the logarithm, as a shift. FiLM (Section 5.2) applies one scale and shift per image from the intrinsics; the PCL applies one per pixel from the ray, in the way spatially-adaptive normalisation modulates features with a per-pixel map [24]. Feeding per-pixel camera maps to the decoder at every scale follows CAM-Convs [2].
 
-I want to be precise about what this layer is. It is a learned, position-dependent correction that sees the camera through the rays. It is not an analytic rectification derived from $K$. It never resamples the feature map, so the features stay aligned with the skip connections and with the output pixels. It also adds parameters: 0.9 M of the 9.8 M parameters of the full model at 32 features.
+**Why I replaced the first version.** The earlier PCL was a residual block over the concatenation of features and rays, $\mathbf{F}' = \mathbf{F} + W_2\, \text{ReLU}(\text{BN}(W_1 [\mathbf{F}; \mathbf{R}]))$ with a 3 x 3 convolution $W_1$. I measured what it had learned after four epochs with the tool of Section 11: on test images its correction was large, 24 to 73 % of the norm of the incoming features, but replacing the ray map by the optical axis changed that correction by only 1 to 12 %. The layer had become an ordinary convolution on the features with 0.9 M additional parameters, and an ablation that removed it measured those parameters and not the rays. In the present form the layer cannot produce a correction that varies over the image without the rays, and it adds 0.08 M parameters at 32 features. `tests/test_models.cpp` checks that the modulation is constant over the image when every ray is the optical axis and varies with real rays.
+
+I want to be precise about what this layer is. It is a learned correction that sees the camera through the rays. It is not an analytic rectification derived from $K$. It never resamples the feature map, so the features stay aligned with the skip connections and with the output pixels.
 
 ---
 
@@ -302,8 +318,8 @@ All networks have four resolution levels and a bottleneck, with the same channel
 | `intrinsics_att` | `intrinsics_unet`, `use_attention: true` | FiLM in every block, CBAM in the decoder | 8.83 M | 32.90 M |
 | `geometry_rays` | `geometry_aware`, `use_pcl: false`, `use_attention: false` | rays at the input + FiLM | 8.82 M | 32.86 M |
 | `geometry_nopcl` | `geometry_aware`, `use_pcl: false` | rays + FiLM + CBAM | 8.88 M | 33.08 M |
-| `geometry_noatt` | `geometry_aware`, `use_attention: false` | rays + FiLM + PCL | 9.71 M | 36.37 M |
-| `geometry` | `geometry_aware` | rays + FiLM + PCL + CBAM | 9.77 M | 36.59 M |
+| `geometry_noatt` | `geometry_aware`, `use_attention: false` | rays + FiLM + PCL | 8.90 M | 33.00 M |
+| `geometry` | `geometry_aware` | rays + FiLM + PCL + CBAM | 8.96 M | 33.22 M |
 
 The parameter counts are the ones reported by `bench` at start-up.
 
@@ -333,7 +349,7 @@ flowchart TD
     E1 --> E2[Encoder blocks 2 to 4<br/>MaxPool, Conv, FiLM, Conv, CBAM]
     E2 --> BN[Bottleneck<br/>MaxPool, Conv, FiLM, Conv, CBAM]
     BN --> U[Transposed convolution x2]
-    U --> P[PCL: residual correction<br/>from features and rays at this scale]
+    U --> P[PCL: per-pixel scale and shift<br/>from the rays at this scale]
     RAY --> P
     P --> C2[Concatenate with skip]
     E2 -. skip .-> C2
@@ -349,7 +365,7 @@ flowchart TD
 
 Details that matter when reading results:
 
-- The ray map enters the encoder only at the first block. In the decoder the PCL adds the rays again at every scale. All blocks receive the camera through FiLM.
+- The ray map enters the encoder only at the first block, as three additional input channels in the manner of CoordConv [20]. In the decoder the PCL adds the rays again at every scale. All blocks receive the camera through FiLM.
 - The PCL corrects the upsampled decoder features before they are concatenated with the skip connection. It does not move features, so both inputs of the concatenation refer to the same pixels.
 - `use_pcl` and `use_attention` switch the PCL and CBAM off. The four combinations are the models `geometry`, `geometry_noatt`, `geometry_nopcl` and `geometry_rays` of the table above. `geometry_rays` differs from `intrinsics` only by the three ray channels at the input.
 
@@ -474,6 +490,8 @@ To separate a wrong global scale from wrong scene structure I report three more 
 
 A camera-aware model should mainly improve the scale error; the median-scaled metrics show whether the structure changed as well.
 
+**Comparing two checkpoints.** `evaluate` writes the metrics of every image, and `scripts/compare_results.py` compares runs image by image: it reports the mean difference of a metric and a 95 % confidence interval from a paired bootstrap [25] with 10,000 resamples of the test images. Pairing removes the variation between easy and hard images, which is much larger than the difference between two models. The interval describes the finite test set only. The variation between training runs with different random seeds is a separate source of uncertainty that has to be measured by training several seeds.
+
 ---
 
 ## 10. Camera-awareness diagnostics
@@ -498,7 +516,92 @@ flowchart LR
 
 ---
 
-## 11. References
+## 11. Inference and visualisation
+
+Three programs use a trained checkpoint. All of them rebuild the network either from the training configuration (`--config`, `--experiment`) or from the model name and width (`--model`, `--features`), with the helpers in `src/inference/inference_utils.h`.
+
+| Program | Source | Input | Output |
+|---|---|---|---|
+| `evaluate` | `src/evaluation/evaluate_main.cpp` | a dataset split | metrics overall and per sensor, per-image metrics, camera diagnostics, a Markdown report |
+| `infer` | `src/inference/infer_main.cpp` | image files and their camera | depth as 16-bit PNG in millimetres, a coloured depth image, a point cloud |
+| `visualize` | `src/visualization/visualize_main.cpp` | dataset samples or image files | one figure per camera component, the numbers behind them, an HTML page |
+
+### 11.1 Inference on image files
+
+An image file is brought to the network resolution exactly as in training: anti-aliased bilinear resize and the intrinsics update of Section 2.4 (`loadImageSample`). The loader and `infer` call the same two functions, `resizeImageAntialiased` and `resizeIntrinsics` in `src/layers/camera_utils.h`, and I checked on a test image that the image-file path and the dataset path give the same prediction to the last digit.
+
+The camera of the image is given as $f_x, f_y, c_x, c_y$ in pixels of the original image, as a file with the matrix $K$, or as the horizontal field of view $\varphi$, from which
+
+$$
+f_x = f_y = \frac{W}{2 \tan(\varphi / 2)}, \qquad c_x = \frac{W - 1}{2}, \quad c_y = \frac{H - 1}{2}.
+$$
+
+A camera-aware model refuses to run without one of these; a guessed camera would silently change the predicted scale. The prediction is interpolated bilinearly to the resolution of the input image, and the point cloud is the back-projection of Section 2.2, $\mathbf{P} = d\, \mathbf{r} / r_z$, written as a PLY file with the colour of each pixel.
+
+### 11.2 Figures of the camera components
+
+FiLM, CBAM and the PCL can record the quantities of their last forward pass (`record` flag). `visualize` switches the recording on, runs one image and draws what each component did. Recording does not change the prediction, which `tests/test_visualization.cpp` checks.
+
+```mermaid
+flowchart TD
+    I[Image and K] --> RAY[Ray map R]
+    I --> NET[Network forward pass<br/>with recording]
+    RAY --> NET
+    RAY --> F1[rays.png, ray_scales.png]
+    NET --> D[Depth]
+    D --> F2[depth.png]
+    D --> BP[Back-projection P = d r / r_z]
+    RAY --> BP
+    BP --> F3[top_view.png, PLY point clouds]
+    NET --> FI[FiLM gamma, beta] --> F4[film.png]
+    NET --> AT[CBAM gates] --> F5[attention_spatial.png<br/>attention_channel.png]
+    NET --> PC[PCL correction] --> F6[correction.png]
+    I --> SW[Repeat with f times s] --> F7[focal_sweep.png, film_sweep.png]
+    I --> AB[Repeat with R = optical axis] --> F8[ray_ablation.png]
+```
+
+| Figure | What it shows | Quantity |
+|---|---|---|
+| `rays.png` | The ray field on the image: principal point, arrows for the sideways part of each ray, iso-lines of the angle to the optical axis; the three ray channels the network receives | $\mathbf{r} = K^{-1}[u, v, 1]^\top / \lVert \cdot \rVert$, angle $\theta = \arccos r_z$ |
+| `ray_scales.png` | The ray map at the four decoder scales, with the largest difference between the pooled map and the rays computed directly for the cell centres | Section 3; the difference is at the level of floating-point rounding |
+| `top_view.png` | The scene from above. Every pixel is placed at its back-projected point, once with the ground truth depth and once with the prediction. For the image row through the principal point, the rays are drawn from the camera to the predicted point, with the ground truth marked on the same ray | $\mathbf{P} = d\, \mathbf{r} / r_z$ |
+| `film.png` | Scale and shift of every FiLM layer for the camera of this image, one cell per channel | $\boldsymbol{\gamma}, \boldsymbol{\beta}$ of Section 5.2 |
+| `film_sweep.png` | How strongly each FiLM layer modulates when the focal length changes | mean $\lvert \gamma - 1 \rvert$ and mean $\lvert \beta \rvert$ per layer |
+| `focal_sweep.png` | The prediction for the same image when the focal length given to the network is multiplied by 0.5 to 2, the difference to the true focal length, and the mean depth against the factor | intrinsics perturbation of Section 10 on one image |
+| `attention_spatial.png`, `attention_channel.png` | The gates of every CBAM block; white leaves the features unchanged, red amplifies, blue attenuates | $\mathbf{g}_s, \mathbf{g}_c$ of Section 5.3 |
+| `correction.png` | Per decoder scale, the size of the PCL correction and the part of it that depends on the rays | see below |
+| `ray_ablation.png` | The prediction with the true ray map and with every ray replaced by the optical axis, FiLM unchanged | change of $\hat{d}$ in metres |
+
+For the PCL I report two numbers per layer. With $\Delta = \mathbf{F}' - \mathbf{F}$ the correction and $\Delta_0$ the correction of the same features when every ray is $(0, 0, 1)$,
+
+$$
+\text{size} = \frac{\text{mean}_{x} \lVert \Delta(x) \rVert_2}{\text{mean}_{x} \lVert \mathbf{F}(x) \rVert_2}, \qquad
+\text{share from rays} = \frac{\text{mean}_{x} \lVert \Delta(x) - \Delta_0(x) \rVert_2}{\text{mean}_{x} \lVert \Delta(x) \rVert_2},
+$$
+
+where the norms run over the channels of one feature cell $x$. The share is 0 for a layer that ignores the rays. This measurement is what showed that the first version of the PCL did not use them (Section 5.4).
+
+On two trained full models (32 base features, 4 epochs, two seeds, four test images from four sensors each) I measured:
+
+| Quantity | Measured range |
+|---|---|
+| Ray pyramid: largest difference between the downsampled rays and rays computed from the scaled intrinsics | below $4 \times 10^{-7}$ |
+| Spatial attention gates, over all eight blocks | 0.11 to 1.77 |
+| Channel attention gates, over all eight blocks | 0.01 to 1.99 |
+| PCL size, two coarse decoder levels | 0.10 to 0.63 |
+| PCL size, two fine decoder levels | 0.19 to 0.99 |
+| PCL share from rays, two coarse decoder levels | 7 % to 19 % |
+| PCL share from rays, two fine decoder levels | 26 % to 54 % |
+| Mean change of the predicted depth when all rays are replaced by the optical axis | 0.19 m to 0.41 m |
+| Mean predicted depth at focal factor 2 divided by that at factor 0.5 | 1.21 to 1.60 |
+
+The attention gates use both sides of 1: the first two encoder blocks attenuate and the bottleneck amplifies, which the earlier gates in $(0, 1)$ could not express. In the revised PCL the modulation without rays is one scale and one shift per channel, constant over the image, so the share from rays is exactly the spatially varying part of the correction. It is largest at the two fine decoder levels, where the ray map has the most resolution. The focal-length response is the weak point: a fourfold change of the focal length changes the mean prediction by a factor of 1.2 to 1.6, far from the factor of 4 of the reference line described below. The network uses the camera, but after four epochs on eight distinct cameras it takes most of its scale from the image content.
+
+The focal-length sweep includes a dashed reference line proportional to the focal length. By the argument of Section 2.3 that is the response of a network that attributes the whole image scale to the camera; I draw it as a reference for reading the plot, not as the correct answer for an image whose true camera is known.
+
+---
+
+## 12. References
 
 Only peer-reviewed publications are listed.
 
@@ -524,3 +627,6 @@ Only peer-reviewed publications are listed.
 20. R. Liu, J. Lehman, P. Molino, F. Petroski Such, E. Frank, A. Sergeev, J. Yosinski. An intriguing failing of convolutional neural networks and the CoordConv solution. *Advances in Neural Information Processing Systems (NeurIPS)*, 2018.
 21. T.-Y. Lin, P. Goyal, R. Girshick, K. He, P. Dollár. Focal loss for dense object detection. *IEEE International Conference on Computer Vision (ICCV)*, 2017.
 22. I. Loshchilov, F. Hutter. SGDR: Stochastic gradient descent with warm restarts. *International Conference on Learning Representations (ICLR)*, 2017.
+23. F. Wang, M. Jiang, C. Qian, S. Yang, C. Li, H. Zhang, X. Wang, X. Tang. Residual attention network for image classification. *IEEE Conference on Computer Vision and Pattern Recognition (CVPR)*, 2017.
+24. T. Park, M.-Y. Liu, T.-C. Wang, J.-Y. Zhu. Semantic image synthesis with spatially-adaptive normalization. *IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2019.
+25. B. Efron. Bootstrap methods: Another look at the jackknife. *The Annals of Statistics*, 7(1):1-26, 1979.

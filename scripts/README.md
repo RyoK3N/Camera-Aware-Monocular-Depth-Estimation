@@ -1,6 +1,6 @@
 # Scripts
 
-These are the helper scripts of the repository. I run all of them from the repository root. The programs they start (`train`, `evaluate`, `bench`) are described in the main `README.md`.
+These are the helper scripts of the repository. I run all of them from the repository root. The programs of the repository (`train`, `evaluate`, `bench`, `infer`, `visualize`) are described in the main `README.md`.
 
 ## Overview
 
@@ -10,6 +10,8 @@ These are the helper scripts of the repository. I run all of them from the repos
 | `download_sunrgbd.sh` | Guides through the download of SUN RGB-D and creates `data/sunrgbd/` |
 | `validate_sunrgbd.cpp` | Source of the `validate_sunrgbd` program, which checks the dataset files and writes the manifest |
 | `prepare_eval_datasets.py` | Adds the official train/test split to the manifest; converts ScanNet and DIODE indoor frames to the SUN RGB-D layout |
+| `analyse_checkpoint.sh` | Runs `evaluate` and `visualize` for one checkpoint and collects the report and the figures in one directory |
+| `compare_results.py` | Compares output directories of `evaluate`: metric tables per sensor and a paired bootstrap interval of the per-image difference to the first run |
 | `train.sh` | Starts `train` for one experiment of a configuration, after checking that the build and the configuration exist |
 | `train_with_monitoring.sh` | Starts TensorBoard and a log monitor in new terminal windows, then runs `train` |
 | `quick_train_m4pro.sh`, `quick_train_production.sh` | `train_with_monitoring.sh` with `configs/train_config_m4pro.yaml` or `configs/train_config_production.yaml` |
@@ -87,4 +89,4 @@ The per-epoch metrics of every run are in `logs/<experiment>/metrics.csv`, which
 
 ## What I have and have not run
 
-I ran `prepare_eval_datasets.py`, `tensorboard_writer.py` and the `validate_sunrgbd` program end to end. For the launch helpers I checked the shell syntax and that the commands they build match the options of the current programs; I have not exercised the code that opens new terminal windows on Linux.
+I ran `prepare_eval_datasets.py`, `tensorboard_writer.py`, `compare_results.py`, `analyse_checkpoint.sh` and the `validate_sunrgbd` program end to end. For the launch helpers I checked the shell syntax and that the commands they build match the options of the current programs; I have not exercised the code that opens new terminal windows on Linux.
