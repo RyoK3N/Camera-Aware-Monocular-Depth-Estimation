@@ -9,6 +9,7 @@
 #include "../src/layers/film_layer.h"
 #include "../src/layers/spatial_attention.h"
 #include "../src/layers/pcl_layer.h"
+#include "../src/layers/camera_utils.h"
 
 using namespace camera_aware_depth;
 
@@ -155,38 +156,248 @@ TestResult testCBAM() {
 
 /**
  * @brief Test Perspective Correction Layer
+ *
+ * Identity at initialisation, shape preserved with rays at a higher
+ * resolution, and a ray-dependent output once the last convolution is non-zero.
  */
 TestResult testPCL() {
     Timer timer;
     TestResult result{"Perspective Correction Layer", false, "", 0.0};
 
     try {
-        int feature_channels = 64;
-        int camera_dim = 4;
-        auto pcl = PerspectiveCorrectionLayer(feature_channels, camera_dim);
+        auto pcl = PerspectiveCorrectionLayer(64);
+        pcl->eval();
 
-        auto features = torch::randn({2, 64, 32, 32});
-        auto camera_intrinsics = torch::randn({2, 4});
-        auto ray_directions = torch::randn({2, 3, 32, 32});
+        auto features = torch::randn({2, 64, 16, 16});
+        auto K = torch::tensor({{{60.0f, 0.0f, 31.5f}, {0.0f, 60.0f, 31.5f}, {0.0f, 0.0f, 1.0f}}}).repeat({2, 1, 1});
+        auto rays = raysFromIntrinsics(K, 64, 64);  // 4x the feature resolution
 
-        // Test 2D transformation
-        auto output = pcl(features, camera_intrinsics);
-
+        auto output = pcl(features, rays);
         if (output.sizes() != features.sizes()) {
-            result.message = "Output shape mismatch (2D)";
+            result.message = "Output shape mismatch";
+            return result;
+        }
+        if ((output - features).abs().max().item<float>() > 1e-6f) {
+            result.message = "Layer is not the identity at initialisation";
             return result;
         }
 
-        // Test 3D transformation
-        auto output_3d = pcl->forward3D(features, camera_intrinsics, ray_directions);
-
-        if (output_3d.sizes() != features.sizes()) {
-            result.message = "Output shape mismatch (3D)";
+        torch::nn::init::normal_(pcl->conv2->weight, 0.0, 0.1);
+        auto K2 = K.clone();
+        K2.index_put_({torch::indexing::Slice(), 0, 0}, 120.0f);
+        K2.index_put_({torch::indexing::Slice(), 1, 1}, 120.0f);
+        auto out_a = pcl(features, rays);
+        auto out_b = pcl(features, raysFromIntrinsics(K2, 64, 64));
+        if ((out_a - out_b).abs().max().item<float>() < 1e-6f) {
+            result.message = "Output does not depend on the rays";
             return result;
         }
 
         result.passed = true;
-        result.message = "All checks passed";
+        result.message = "identity at init, ray dependent";
+
+    } catch (const std::exception& e) {
+        result.message = std::string("Exception: ") + e.what();
+    }
+
+    result.duration_ms = timer.elapsed_ms();
+    return result;
+}
+
+/**
+ * @brief Downsampled rays must equal the rays of the smaller image
+ */
+TestResult testRayDownsampling() {
+    Timer timer;
+    TestResult result{"Ray downsampling", false, "", 0.0};
+
+    try {
+        auto K = torch::tensor({{{70.0f, 0.0f, 22.3f}, {0.0f, 65.0f, 14.1f}, {0.0f, 0.0f, 1.0f}}});
+        auto rays = raysFromIntrinsics(K, 32, 48);
+        if ((rays.norm(2, 1) - 1.0f).abs().max().item<float>() > 1e-5f) {
+            result.message = "Rays are not unit vectors";
+            return result;
+        }
+
+        const float f = 4.0f;
+        auto Ks = K.clone();
+        Ks[0][0][0] = 70.0f / f;
+        Ks[0][1][1] = 65.0f / f;
+        Ks[0][0][2] = (22.3f + 0.5f) / f - 0.5f;
+        Ks[0][1][2] = (14.1f + 0.5f) / f - 0.5f;
+        auto expected = raysFromIntrinsics(Ks, 8, 12);
+        auto got = downsampleRays(rays, 4);
+        float err = (got - expected).abs().max().item<float>();
+        if (got.sizes() != expected.sizes() || err > 1e-5f) {
+            result.message = "Mismatch " + std::to_string(err);
+            return result;
+        }
+
+        result.passed = true;
+        result.message = "max error " + std::to_string(err);
+
+    } catch (const std::exception& e) {
+        result.message = std::string("Exception: ") + e.what();
+    }
+
+    result.duration_ms = timer.elapsed_ms();
+    return result;
+}
+
+/**
+ * Nearest-neighbour depth resize takes the source pixel under the centre of
+ * every target pixel and never mixes values
+ */
+TestResult testDepthResize() {
+    TestResult result{"Depth resize through pixel centres", false, "", 0.0};
+    Timer timer;
+
+    try {
+        // Source value = 100 * row + column, so every output value names its source pixel
+        const int h = 7, w = 10, H = 3, W = 4;
+        auto rows = torch::arange(h, torch::kFloat32).view({h, 1}) * 100.0f;
+        auto cols = torch::arange(w, torch::kFloat32).view({1, w});
+        auto src = (rows + cols).unsqueeze(0);  // (1, h, w)
+
+        auto out = resizeNearestCentre(src, H, W);
+        if (out.size(1) != H || out.size(2) != W) {
+            result.message = "Output size incorrect";
+            return result;
+        }
+        for (int i = 0; i < H; ++i) {
+            for (int j = 0; j < W; ++j) {
+                int si = static_cast<int>(std::floor((i + 0.5) * h / H));
+                int sj = static_cast<int>(std::floor((j + 0.5) * w / W));
+                float expected = 100.0f * si + sj;
+                if (out[0][i][j].item<float>() != expected) {
+                    result.message = "Pixel (" + std::to_string(i) + ", " + std::to_string(j) + ") is " +
+                                     std::to_string(out[0][i][j].item<float>()) + ", expected " +
+                                     std::to_string(expected);
+                    return result;
+                }
+            }
+        }
+
+        // The same size returns the input unchanged
+        if (!torch::equal(resizeNearestCentre(src, h, w), src)) {
+            result.message = "Identity resize changed the values";
+            return result;
+        }
+
+        result.passed = true;
+        result.message = "7x10 -> 3x4 takes the centre pixels";
+    } catch (const std::exception& e) {
+        result.message = std::string("Exception: ") + e.what();
+    }
+
+    result.duration_ms = timer.elapsed_ms();
+    return result;
+}
+
+/**
+ * Untrained models start at the depth prior, not at max_depth / 2
+ */
+TestResult testInitialDepth() {
+    TestResult result{"Initial depth prior", false, "", 0.0};
+    Timer timer;
+
+    try {
+        torch::manual_seed(0);
+        const float max_depth = 10.0f;
+        auto rgb = torch::rand({4, 3, 64, 64});
+        auto K = torch::tensor({{60.0f, 0.0f, 31.5f}, {0.0f, 60.0f, 31.5f}, {0.0f, 0.0f, 1.0f}})
+                     .unsqueeze(0).repeat({4, 1, 1});
+        auto k4 = intrinsicsVector(K);
+        auto rays = raysFromIntrinsics(K, 64, 64);
+
+        BaselineUNet baseline(3, 16, max_depth);
+        IntrinsicsConditionedUNet intrinsics(3, 16, 4, max_depth);
+        GeometryAwareNetwork geometry(3, 16, 4, max_depth);
+
+        // The bias alone gives max_depth * sigmoid(logit(0.25)) = 2.5 m
+        float bias_depth = max_depth * torch::sigmoid(geometry->out_conv->bias).item<float>();
+        if (std::abs(bias_depth - 2.5f) > 1e-4f) {
+            result.message = "Output bias gives " + std::to_string(bias_depth) + " m, expected 2.5 m";
+            return result;
+        }
+
+        // In training mode (batch statistics) the mean prediction must be much
+        // closer to the 2.5 m prior than to max_depth / 2 = 5 m
+        float means[3] = {baseline->forward(rgb).mean().item<float>(),
+                          intrinsics->forward(rgb, k4).mean().item<float>(),
+                          geometry->forward(rgb, rays, k4).mean().item<float>()};
+        for (float m : means) {
+            if (m < 1.5f || m > 3.75f) {
+                result.message = "Untrained mean prediction " + std::to_string(m) + " m is far from the prior";
+                return result;
+            }
+        }
+
+        result.passed = true;
+        result.message = "untrained means " + std::to_string(means[0]) + ", " + std::to_string(means[1]) +
+                         ", " + std::to_string(means[2]) + " m";
+    } catch (const std::exception& e) {
+        result.message = std::string("Exception: ") + e.what();
+    }
+
+    result.duration_ms = timer.elapsed_ms();
+    return result;
+}
+
+/**
+ * @brief In eval mode the prediction of an image must not depend on the batch
+ */
+TestResult testBatchIndependence() {
+    Timer timer;
+    TestResult result{"Batch-size independence (eval)", false, "", 0.0};
+
+    try {
+        torch::manual_seed(0);
+        auto rgb = torch::rand({4, 3, 64, 64});
+        auto k4 = torch::tensor({{60.0f, 60.0f, 31.5f, 31.5f}, {45.0f, 47.0f, 30.0f, 33.0f},
+                                 {80.0f, 80.0f, 31.5f, 31.5f}, {52.0f, 50.0f, 35.0f, 28.0f}});
+        auto K = torch::zeros({4, 3, 3});
+        for (int i = 0; i < 4; ++i) {
+            K[i][0][0] = k4[i][0]; K[i][1][1] = k4[i][1]; K[i][0][2] = k4[i][2]; K[i][1][2] = k4[i][3];
+            K[i][2][2] = 1.0f;
+        }
+        auto rays = raysFromIntrinsics(K, 64, 64);
+        using torch::indexing::Slice;
+
+        auto film = IntrinsicsConditionedUNet(3, 16, 4, 10.0f);
+        auto geo = GeometryAwareNetwork(3, 16, 4, 10.0f, true, true);
+        // Perturb all weights so that FiLM and the PCL leave their identity initialisation
+        {
+            torch::NoGradGuard perturb;
+            for (auto& p : film->parameters()) p.add_(torch::randn_like(p) * 0.02);
+            for (auto& p : geo->parameters()) p.add_(torch::randn_like(p) * 0.02);
+        }
+        film->eval();
+        geo->eval();
+        torch::NoGradGuard ng;
+
+        float e1 = (film->forward(rgb, k4).index({Slice(0, 1)}) -
+                    film->forward(rgb.index({Slice(0, 1)}), k4.index({Slice(0, 1)}))).abs().max().item<float>();
+        float e2 = (geo->forward(rgb, rays, k4).index({Slice(0, 1)}) -
+                    geo->forward(rgb.index({Slice(0, 1)}), rays.index({Slice(0, 1)}),
+                                 k4.index({Slice(0, 1)}))).abs().max().item<float>();
+        if (e1 > 1e-4f || e2 > 1e-4f) {
+            result.message = "Batch of 4 vs single image differ: intrinsics " + std::to_string(e1) +
+                             ", geometry " + std::to_string(e2);
+            return result;
+        }
+
+        // The camera must matter: a different focal length changes the prediction
+        auto k4b = k4.clone();
+        k4b.index_put_({Slice(), Slice(0, 2)}, k4.index({Slice(), Slice(0, 2)}) * 2.0f);
+        float d = (film->forward(rgb, k4) - film->forward(rgb, k4b)).abs().max().item<float>();
+        if (d < 1e-6f) {
+            result.message = "Intrinsics U-Net ignores the intrinsics";
+            return result;
+        }
+
+        result.passed = true;
+        result.message = "max difference " + std::to_string(std::max(e1, e2));
 
     } catch (const std::exception& e) {
         result.message = std::string("Exception: ") + e.what();
@@ -313,12 +524,8 @@ TestResult testGeometryAwareNetwork() {
         // Check parameter count
         auto param_count = model->count_parameters();
 
-        // Check memory estimate
-        auto memory_mb = model->estimate_memory_mb(1, 128, 128);
-
         result.passed = true;
-        result.message = std::to_string(param_count) + " params, " +
-                        std::to_string(static_cast<int>(memory_mb)) + " MB";
+        result.message = std::to_string(param_count) + " params";
 
     } catch (const std::exception& e) {
         result.message = std::string("Exception: ") + e.what();
@@ -487,7 +694,8 @@ TestResult testCombinedDepthLoss() {
         }
 
         // Test getComponents
-        auto components = loss.getComponents(pred, gt, image);
+        auto K = torch::tensor({{60.0f, 0.0f, 31.5f}, {0.0f, 60.0f, 31.5f}, {0.0f, 0.0f, 1.0f}});
+        auto components = loss.getComponentsWithIntrinsics(pred, gt, image, K);
 
         if (components.find("si_loss") == components.end() ||
             components.find("grad_loss") == components.end() ||
@@ -558,6 +766,107 @@ TestResult testBackwardPass() {
 }
 
 /**
+ * @brief Masking: holes in the ground truth must not contribute, and a batch
+ *        without valid pixels must give a zero loss that can be back-propagated
+ */
+TestResult testLossMasking() {
+    Timer timer;
+    TestResult result{"Loss masking", false, "", 0.0};
+
+    try {
+        torch::manual_seed(0);
+        auto gt = torch::rand({2, 1, 64, 64}) * 4.0f + 0.5f;
+        auto image = torch::rand({2, 3, 64, 64});
+        auto K = torch::tensor({{60.0f, 0.0f, 31.5f}, {0.0f, 60.0f, 31.5f}, {0.0f, 0.0f, 1.0f}});
+        using torch::indexing::Slice;
+
+        // Prediction equals the ground truth where it exists; the holes hold garbage
+        auto gt_holes = gt.clone();
+        gt_holes.index_put_({Slice(), Slice(), Slice(10, 30), Slice(20, 45)}, 0.0f);
+        auto mask = gt_holes > 0.1f;
+
+        GradientMatchingLoss grad_loss;
+        ScaleInvariantLoss si_loss;
+        BackProjectionLoss point_loss;
+        float g = grad_loss.forward(gt, gt_holes, mask).item<float>();
+        float si = si_loss.forward(gt, gt_holes, mask).item<float>();
+        float pt = point_loss.forward(gt, gt_holes, K, mask).item<float>();
+        if (g > 1e-5f || std::abs(si) > 1e-5f || pt > 1e-5f) {
+            result.message = "Holes leak into the loss: grad " + std::to_string(g) + ", si " +
+                             std::to_string(si) + ", point " + std::to_string(pt);
+            return result;
+        }
+
+        // No valid pixel at all
+        auto pred = (torch::rand({2, 1, 64, 64}) + 0.5f).requires_grad_(true);
+        CombinedDepthLoss loss;
+        auto empty = torch::zeros({2, 1, 64, 64});
+        auto terms = loss.forwardTerms(pred, empty, image, K, empty > 0.1f);
+        auto supervised = terms.si + terms.grad + terms.point;
+        if (!supervised.requires_grad() || supervised.item<float>() != 0.0f) {
+            result.message = "Empty mask must give a differentiable zero";
+            return result;
+        }
+        terms.total.backward();
+        if (!torch::isfinite(pred.grad()).all().item<bool>()) {
+            result.message = "Non-finite gradient with an empty mask";
+            return result;
+        }
+
+        result.passed = true;
+
+    } catch (const std::exception& e) {
+        result.message = std::string("Exception: ") + e.what();
+    }
+
+    result.duration_ms = timer.elapsed_ms();
+    return result;
+}
+
+/**
+ * @brief The point loss must equal the mean distance between back-projected points
+ */
+TestResult testBackProjectionLoss() {
+    Timer timer;
+    TestResult result{"Back-projected point loss", false, "", 0.0};
+
+    try {
+        torch::manual_seed(0);
+        int H = 24, W = 32;
+        auto pred = torch::rand({1, 1, H, W}) * 4.0f + 0.5f;
+        auto gt = torch::rand({1, 1, H, W}) * 4.0f + 0.5f;
+        auto K = torch::tensor({{{40.0f, 0.0f, 15.2f}, {0.0f, 42.0f, 11.7f}, {0.0f, 0.0f, 1.0f}}});
+
+        // Reference: explicit point clouds P = D * K^-1 [u v 1]^T
+        auto Kinv = torch::inverse(K[0]);
+        double sum = 0.0;
+        for (int v = 0; v < H; ++v) {
+            for (int u = 0; u < W; ++u) {
+                auto pix = torch::tensor({static_cast<float>(u), static_cast<float>(v), 1.0f});
+                auto dir = torch::matmul(Kinv, pix);
+                auto diff = dir * (pred[0][0][v][u] - gt[0][0][v][u]);
+                sum += diff.norm().item<double>();
+            }
+        }
+        double expected = sum / (H * W);
+        double got = BackProjectionLoss().forward(pred, gt, K).item<double>();
+        if (std::abs(got - expected) > 1e-4) {
+            result.message = "got " + std::to_string(got) + ", expected " + std::to_string(expected);
+            return result;
+        }
+
+        result.passed = true;
+        result.message = "matches explicit back-projection";
+
+    } catch (const std::exception& e) {
+        result.message = std::string("Exception: ") + e.what();
+    }
+
+    result.duration_ms = timer.elapsed_ms();
+    return result;
+}
+
+/**
  * @brief Main test runner
  */
 int main() {
@@ -579,6 +888,12 @@ int main() {
     results.push_back(testPCL());
     printTestResult(results.back());
 
+    results.push_back(testRayDownsampling());
+    printTestResult(results.back());
+
+    results.push_back(testDepthResize());
+    printTestResult(results.back());
+
     std::cout << "\nModel Tests:\n";
     std::cout << "------------\n";
     results.push_back(testBaselineUNet());
@@ -593,6 +908,12 @@ int main() {
     results.push_back(testLightweightGeometryNetwork());
     printTestResult(results.back());
 
+    results.push_back(testBatchIndependence());
+    printTestResult(results.back());
+
+    results.push_back(testInitialDepth());
+    printTestResult(results.back());
+
     std::cout << "\nLoss Function Tests:\n";
     std::cout << "--------------------\n";
     results.push_back(testScaleInvariantLoss());
@@ -605,6 +926,12 @@ int main() {
     printTestResult(results.back());
 
     results.push_back(testCombinedDepthLoss());
+    printTestResult(results.back());
+
+    results.push_back(testLossMasking());
+    printTestResult(results.back());
+
+    results.push_back(testBackProjectionLoss());
     printTestResult(results.back());
 
     std::cout << "\nGradient Tests:\n";

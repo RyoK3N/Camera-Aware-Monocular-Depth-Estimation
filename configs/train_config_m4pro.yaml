@@ -1,217 +1,146 @@
-# Training Configuration Optimized for Mac M4 Pro
-# Hardware: 24GB Unified Memory, 16 GPU Cores (Metal Performance Shaders)
-# Optimized for maximum performance on Apple Silicon
+# Training configuration for Apple Silicon
+# Uses the MPS backend. Set PYTORCH_ENABLE_MPS_FALLBACK=1 in the environment.
+#
+# Every key in this file is read by src/training/train_config.h. Run with
+#   ./build/train --config configs/train_config_m4pro.yaml [--experiment NAME]
 
 experiment:
   name: "baseline_unet_m4pro"
-  description: "Baseline U-Net training optimized for Mac M4 Pro"
-  tags: ["baseline", "unet", "sunrgbd", "m4pro", "mps"]
+  description: "Baseline U-Net on SUN RGB-D, Apple Silicon GPU"
   seed: 42
-  deterministic: false
 
-# Dataset configuration
 data:
-  dataset_name: "sunrgbd"
-  data_dir: "./data/sunrgbd"
-  manifest_path: "./data/sunrgbd_manifest.json"
-
-  # Split configuration
+  # Manifest with a "split" field per image (official SUN RGB-D split:
+  # 5,285 train / 5,050 test). Paths in the manifest are relative to the
+  # repository root.
+  manifest_path: "./data/manifests/sunrgbd_split.json"
   train_split: "train"
   val_split: "test"
-
-  # Sensor filtering (empty = use all sensors)
-  sensor_types: []  # Use all: ["kv1", "kv2", "realsense", "xtion"]
-
-  # Image preprocessing - Optimized for M4 Pro
-  # Smaller images = faster processing, less memory
-  input_height: 240
+  sensor_types: []          # empty = all of kv1, kv2, realsense, xtion
+  input_height: 240         # must be divisible by 16
   input_width: 320
 
-  # Data augmentation - Enabled for better generalization
-  augmentation:
-    random_crop: true
+  augmentation:             # training split only
+    enabled: true
+    random_crop: true       # crop at native resolution, then resize: acts as a zoom
+    crop_scale_min: 0.7     # crop keeps 70-100 % of each side (focal length x1.0-1.43)
+    crop_scale_max: 1.0
     horizontal_flip: true
     flip_probability: 0.5
-    color_jitter: true
+    color_jitter: true      # brightness and contrast
     brightness: 0.2
     contrast: 0.2
-    saturation: 0.2
-    hue: 0.1
 
-# Model configuration
 model:
-  architecture: "baseline_unet"
+  architecture: "baseline_unet"   # baseline_unet | intrinsics_unet | geometry_aware
+  init_features: 64
+  max_depth: 10.0                 # metres, upper bound of the sigmoid output
+  use_attention: false            # intrinsics_unet: CBAM in the decoder
+                                  # geometry_aware: CBAM in every block (default true)
+  # use_pcl: true                 # geometry_aware only: perspective correction layers
 
-  # Architecture parameters
-  in_channels: 3
-  init_features: 64  # 64 features for good performance vs speed balance
-  max_depth: 10.0
-
-# Optimization configuration - Tuned for M4 Pro
 optimization:
-  optimizer: "adamw"
-  learning_rate: 2.0e-4  # Slightly higher LR for faster convergence
+  optimizer: "adamw"        # adamw | adam | sgd
+  learning_rate: 2.0e-4
   weight_decay: 1.0e-5
-
-  # Adam parameters
   adam:
     betas: [0.9, 0.999]
     eps: 1.0e-8
-
-  # Learning rate scheduling
-  lr_scheduler: "step"
-  lr_step_size: 10
-  lr_gamma: 0.5
-  lr_warmup_epochs: 2
-  lr_min: 1.0e-6
-
-  # Gradient management
+  sgd:
+    momentum: 0.9
+  lr_scheduler: "step"      # step | cosine | none
+  lr_step_size: 10          # step: epochs between decays
+  lr_gamma: 0.5             # step: decay factor
+  lr_min: 1.0e-6           # cosine: final learning rate
+  lr_warmup_epochs: 2       # linear warmup from 0
   gradient_clip: true
-  gradient_clip_value: 1.0
+  gradient_clip_value: 1.0  # maximum global gradient norm
 
-# Loss function configuration
 loss:
-  # Loss weights
-  si_weight: 1.0          # Scale-invariant loss (main depth accuracy)
-  grad_weight: 0.1        # Gradient matching loss (edge sharpness)
-  smooth_weight: 0.001    # Edge-aware smoothness
-  reproj_weight: 0.01     # Reprojection error (geometric consistency with camera intrinsics)
-                          # Based on 2024-2025 research: UniDepth, Long-term reprojection loss
-
-  # Depth range
-  min_depth: 0.1
+  si_weight: 1.0            # scale-invariant log loss
+  grad_weight: 0.1          # multi-scale gradient matching
+  smooth_weight: 0.001      # edge-aware smoothness
+  point_weight: 0.01        # back-projected point distance (uses the intrinsics)
+  min_depth: 0.1            # metres; ground truth outside [min, max] is ignored
   max_depth: 10.0
 
-# Training loop configuration - Optimized for M4 Pro
 training:
-  num_epochs: 100  # More epochs for better convergence
-  batch_size: 16   # Optimized for 24GB unified memory
-  num_workers: 8   # Utilize 16 cores (half for data loading)
-  pin_memory: false  # Not needed for unified memory architecture
-  prefetch_factor: 2
+  num_epochs: 100
+  batch_size: 16
+  num_workers: 8            # image decoding threads
+  log_interval: 10          # steps between batch-level TensorBoard scalars
+  val_interval: 5           # epochs between validation passes
 
-  # Mixed precision (Note: MPS backend support varies)
-  use_amp: false
-
-  # Logging intervals
-  log_interval: 10        # Log every 10 batches
-  val_interval: 10        # Validate every 10 epochs
-  viz_interval: 1         # Visualize every epoch
-
-# Validation and visualization
-visualization:
-  save_predictions: true
-  num_viz_samples: 8      # More samples for better insight
-  save_error_maps: true
-  colormap: "viridis"
-
-# Validation metrics
 validation:
-  metrics: ["abs_rel", "sq_rel", "rmse", "rmse_log",
-            "delta_1.25", "delta_1.25^2", "delta_1.25^3"]
-  primary_metric: "abs_rel"
-  metric_mode: "min"
-  min_depth: 0.1
-  max_depth: 10.0
+  primary_metric: "abs_rel" # selects best.pt and drives early stopping
+  metric_mode: "min"        # min | max
+  max_images: 0             # 0 = whole validation split
 
-# Checkpointing configuration
 checkpointing:
-  checkpoint_dir: "./checkpoints"
-  save_interval: 10       # Save every 10 epochs
-  save_best_only: false   # Save all checkpoints for comparison
-  save_last: true
-  keep_last_n: 5          # Keep last 5 checkpoints
+  checkpoint_dir: "./checkpoints"   # files go to <checkpoint_dir>/<experiment.name>/
+  save_interval: 10                 # epochs between epoch_N.pt files (0 = none)
+  keep_last_n: 5                    # number of epoch_N.pt files kept
 
-# Early stopping
 early_stopping:
   enabled: true
-  patience: 20           # More patience for better convergence
+  patience: 20              # epochs without improvement of the primary metric
   min_delta: 1.0e-4
 
-# Logging and experiment tracking
 logging:
-  log_dir: "./logs"
-
-  # TensorBoard - Primary monitoring tool (Enhanced with state-of-the-art visualizations)
+  log_dir: "./logs"         # metrics.csv and final_metrics.json in <log_dir>/<experiment.name>/
   tensorboard:
     enabled: true
     tensorboard_dir: "./runs"
-    log_scalar_interval: 10
-    log_image_interval: 1      # Log images every epoch
-    log_histogram_interval: 5   # Log weights/gradients every 5 epochs (enhanced)
+    log_image_interval: 1       # epochs between prediction panels (0 = none)
+    num_images: 8
+    log_histogram_interval: 0   # epochs between weight/gradient histograms (0 = none)
 
-  # CSV logging for easy analysis
-  csv:
-    enabled: true
-    metrics_file: "metrics.csv"
-    losses_file: "losses.csv"
-
-  console:
-    verbose: true
-    show_progress_bar: true
-
-# Hardware configuration - Mac M4 Pro Specific
 hardware:
-  device: "mps"      # Metal Performance Shaders for GPU acceleration
-  use_mps: true      # Enable MPS backend
-  num_threads: 16    # Use all 16 cores for CPU operations
+  device: "mps"            # auto | cpu | cuda | mps
+  num_threads: 2            # CPU threads used by LibTorch itself
 
-  # Memory optimization for unified memory
-  memory_optimization:
-    enabled: true
-    max_memory_cached: 20  # GB - Leave 4GB for system
-
-# Performance tuning for M4 Pro
-performance:
-  # Enable Metal optimizations
-  use_metal: true
-
-  # Data loading optimization
-  persistent_workers: true
-  multiprocessing_context: "fork"  # Faster on macOS
-
-  # Compilation optimizations
-  torch_compile: false  # May not be fully supported on MPS yet
-
-# Debug mode (for quick testing)
 debug:
-  enabled: false
-  num_train_samples: 100
-  num_val_samples: 50
+  enabled: false            # or pass --debug
   num_epochs: 2
-  log_interval: 5
+  num_train_samples: 96
+  num_val_samples: 48
 
-# Dataset statistics (for reference)
-dataset_info:
-  total_images: 10335
-  train_images: 10335  # Using all for training
-  val_images: 10335    # Same for validation (will use subset)
-  sensors:
-    kv1: 2003
-    kv2: 3784
-    realsense: 1159
-    xtion: 3389
+# Named overrides, selected with --experiment NAME. Each entry is merged over
+# the settings above; experiment.name defaults to the key.
+experiments:
+  baseline_small:
+    model:
+      init_features: 32
 
-# Expected performance on M4 Pro
-expected_performance:
-  training_time_per_epoch: "~5-8 minutes"  # Estimated with MPS
-  total_training_time: "~8-13 hours"       # For 100 epochs
-  memory_usage: "~12-16 GB"                # Peak memory usage
-  throughput: "~25-30 samples/sec"         # With batch_size=16
+  intrinsics_only:
+    model:
+      architecture: "intrinsics_unet"
 
-# Recommended monitoring
-monitoring:
-  check_memory: "Activity Monitor"
-  check_gpu: "sudo powermetrics --samplers gpu_power"
-  tensorboard: "tensorboard --logdir=./runs"
+  intrinsics_attention:
+    model:
+      architecture: "intrinsics_unet"
+      use_attention: true
 
-# Notes for M4 Pro optimization
-optimization_notes:
-  - "Batch size of 16 optimized for 24GB unified memory"
-  - "8 data loading workers to utilize 16 cores efficiently"
-  - "MPS backend for GPU acceleration (Metal Performance Shaders)"
-  - "Validation every 10 epochs to balance training speed and monitoring"
-  - "Image size 240x320 for optimal throughput"
-  - "Pin memory disabled (not needed for unified memory)"
-  - "Higher learning rate (2e-4) for faster convergence"
-  - "More epochs (100) to fully utilize training capacity"
+  geometry_aware_full:
+    model:
+      architecture: "geometry_aware"
+      use_pcl: true
+      use_attention: true
+
+  ablation_no_pcl:
+    model:
+      architecture: "geometry_aware"
+      use_pcl: false
+      use_attention: true
+
+  ablation_no_attention:
+    model:
+      architecture: "geometry_aware"
+      use_pcl: true
+      use_attention: false
+
+  ablation_rays_only:
+    model:
+      architecture: "geometry_aware"
+      use_pcl: false
+      use_attention: false

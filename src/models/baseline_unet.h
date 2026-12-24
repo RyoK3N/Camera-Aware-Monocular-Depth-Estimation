@@ -2,6 +2,7 @@
 #define BASELINE_UNET_H
 
 #include <torch/torch.h>
+#include "../layers/depth_head.h"
 
 namespace camera_aware_depth {
 
@@ -163,6 +164,7 @@ struct BaselineUNetImpl : torch::nn::Module {
         out_conv = register_module("out_conv", torch::nn::Conv2d(
             torch::nn::Conv2dOptions(init_features, 1, 1)
         ));
+        initDepthOutputBias(out_conv, max_depth);
     }
 
     /**

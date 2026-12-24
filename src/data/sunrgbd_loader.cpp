@@ -1,3 +1,4 @@
+#include "../layers/camera_utils.h"
 #include "sunrgbd_loader.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -76,7 +77,6 @@ void SunRGBDLoader::loadManifest() {
         sample.intrinsic_path = sample.image_dir + "/intrinsics.txt";
         sample.extrinsic_path = sample.image_dir + "/extrinsics";
         sample.scene_path = sample.image_dir + "/scene.txt";
-        sample.ray_path = sample.image_dir + "/rays.bin";
 
         // Verify required files exist
         if (fs::exists(sample.intrinsic_path)) {
@@ -154,24 +154,18 @@ SunRGBDSample SunRGBDLoader::getSample(size_t index) {
         sample.scene_type = loadSceneType(path.scene_path);
     }
 
-    // Load or compute ray directions
-    if (fs::exists(path.ray_path)) {
-        sample.ray_directions = loadRayDirections(path.ray_path);
-    } else {
-        // Ray directions will need to be computed
-        int H = sample.rgb.size(1);
-        int W = sample.rgb.size(2);
-        sample.ray_directions = torch::zeros({3, H, W});
-    }
-
-    // Resize to target dimensions
-    resizeSample(sample);
-
-    // Apply augmentation if enabled
+    // Augment at the native resolution, then resize once. Cropping after the
+    // resize would throw away resolution before upsampling again.
     if (augmentation_enabled_ && split_ == "train") {
         sample = augmentSample(sample);
-        // Resize again after augmentation to ensure consistent batch dimensions
-        resizeSample(sample);
+    }
+    resizeSample(sample);
+
+    // Ray directions always come from the final intrinsics, so they are
+    // consistent with every crop, flip and resize applied above.
+    if (compute_rays_) {
+        sample.ray_directions = raysFromIntrinsics(
+            sample.intrinsics.unsqueeze(0), sample.rgb.size(1), sample.rgb.size(2)).squeeze(0);
     }
 
     return sample;
@@ -344,29 +338,6 @@ std::string SunRGBDLoader::loadSceneType(const std::string& path) {
     return scene_type;
 }
 
-torch::Tensor SunRGBDLoader::loadRayDirections(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) {
-        throw std::runtime_error("Cannot open ray directions file: " + path);
-    }
-
-    // Read header
-    int32_t height, width;
-    file.read(reinterpret_cast<char*>(&height), sizeof(int32_t));
-    file.read(reinterpret_cast<char*>(&width), sizeof(int32_t));
-
-    // Read ray data
-    std::vector<float> ray_data(height * width * 3);
-    file.read(reinterpret_cast<char*>(ray_data.data()), ray_data.size() * sizeof(float));
-    file.close();
-
-    // Create tensor (H*W, 3) and reshape to (3, H, W)
-    torch::Tensor rays = torch::from_blob(ray_data.data(), {height * width, 3}, torch::kFloat32).clone();
-    rays = rays.view({height, width, 3}).permute({2, 0, 1}); // (3, H, W)
-
-    return rays;
-}
-
 SunRGBDSample SunRGBDLoader::augmentSample(SunRGBDSample sample) {
     // Random crop
     if (aug_config_.enable_random_crop) {
@@ -379,8 +350,8 @@ SunRGBDSample SunRGBDLoader::augmentSample(SunRGBDSample sample) {
         int crop_h = static_cast<int>(H * scale);
         int crop_w = static_cast<int>(W * scale);
 
-        std::uniform_int_distribution<int> x_dist(0, std::max(1, W - crop_w));
-        std::uniform_int_distribution<int> y_dist(0, std::max(1, H - crop_h));
+        std::uniform_int_distribution<int> x_dist(0, std::max(0, W - crop_w));
+        std::uniform_int_distribution<int> y_dist(0, std::max(0, H - crop_h));
 
         int crop_x = x_dist(rng_);
         int crop_y = y_dist(rng_);
@@ -419,11 +390,6 @@ void SunRGBDLoader::applyCrop(SunRGBDSample& sample, float scale, int crop_x, in
                                        torch::indexing::Slice(crop_y, crop_y + crop_h),
                                        torch::indexing::Slice(crop_x, crop_x + crop_w)});
 
-    sample.ray_directions = sample.ray_directions.index({
-        torch::indexing::Slice(),
-        torch::indexing::Slice(crop_y, crop_y + crop_h),
-        torch::indexing::Slice(crop_x, crop_x + crop_w)});
-
     // Update intrinsics (adjust principal point)
     auto K = sample.intrinsics.clone();
     K[0][2] = K[0][2].item<float>() - crop_x; // cx
@@ -435,12 +401,8 @@ void SunRGBDLoader::applyHorizontalFlip(SunRGBDSample& sample) {
     // Flip tensors
     sample.rgb = torch::flip(sample.rgb, {2});
     sample.depth = torch::flip(sample.depth, {2});
-    sample.ray_directions = torch::flip(sample.ray_directions, {2});
 
-    // Flip x-component of ray directions
-    sample.ray_directions[0] = -sample.ray_directions[0];
-
-    // Update intrinsics (flip cx)
+    // Pixel u moves to W - 1 - u, so the principal point does the same
     auto K = sample.intrinsics.clone();
     int W = sample.rgb.size(2);
     K[0][2] = W - K[0][2].item<float>() - 1; // cx
@@ -468,41 +430,34 @@ void SunRGBDLoader::resizeSample(SunRGBDSample& sample) {
         return;
     }
 
-    // Resize using interpolation
-    sample.rgb = torch::nn::functional::interpolate(
+    // RGB: bilinear with an anti-aliasing filter. The images are reduced by a
+    // factor of about two, and plain bilinear sampling would alias fine texture.
+    sample.rgb = torch::clamp(torch::nn::functional::interpolate(
         sample.rgb.unsqueeze(0),
         torch::nn::functional::InterpolateFuncOptions()
             .size(std::vector<int64_t>{target_height_, target_width_})
             .mode(torch::kBilinear)
             .align_corners(false)
-    ).squeeze(0);
+            .antialias(true)
+    ).squeeze(0), 0.0f, 1.0f);
 
-    sample.depth = torch::nn::functional::interpolate(
-        sample.depth.unsqueeze(0),
-        torch::nn::functional::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{target_height_, target_width_})
-            .mode(torch::kNearest)
-    ).squeeze(0);
+    // Depth: nearest neighbour through the pixel centres, so that no depth is
+    // invented across object boundaries or sensor holes and the depth map stays
+    // registered with the image and the intrinsics below. (The "nearest" mode of
+    // interpolate takes the top-left source pixel instead, which shifts the
+    // depth map by up to one source pixel against the image.)
+    sample.depth = resizeNearestCentre(sample.depth, target_height_, target_width_);
 
-    if (sample.ray_directions.numel() > 0) {
-        sample.ray_directions = torch::nn::functional::interpolate(
-            sample.ray_directions.unsqueeze(0),
-            torch::nn::functional::InterpolateFuncOptions()
-                .size(std::vector<int64_t>{target_height_, target_width_})
-                .mode(torch::kBilinear)
-                .align_corners(false)
-        ).squeeze(0);
-    }
-
-    // Update intrinsics for new dimensions
+    // Update intrinsics for the new dimensions. Pixel centres have integer
+    // coordinates, so a resize maps u to (u + 0.5) * s - 0.5.
     float scale_x = static_cast<float>(target_width_) / current_w;
     float scale_y = static_cast<float>(target_height_) / current_h;
 
     auto K = sample.intrinsics.clone();
     K[0][0] = K[0][0].item<float>() * scale_x; // fx
     K[1][1] = K[1][1].item<float>() * scale_y; // fy
-    K[0][2] = K[0][2].item<float>() * scale_x; // cx
-    K[1][2] = K[1][2].item<float>() * scale_y; // cy
+    K[0][2] = (K[0][2].item<float>() + 0.5f) * scale_x - 0.5f; // cx
+    K[1][2] = (K[1][2].item<float>() + 0.5f) * scale_y - 0.5f; // cy
     sample.intrinsics = K;
 }
 

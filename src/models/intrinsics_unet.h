@@ -2,6 +2,8 @@
 #define INTRINSICS_UNET_H
 
 #include <torch/torch.h>
+#include "../layers/depth_head.h"
+#include "../layers/camera_utils.h"
 #include "../layers/film_layer.h"
 #include "../layers/spatial_attention.h"
 
@@ -191,6 +193,7 @@ struct IntrinsicsConditionedUNetImpl : torch::nn::Module {
         out_conv = register_module("out_conv", torch::nn::Conv2d(
             torch::nn::Conv2dOptions(init_features, 1, 1)
         ));
+        initDepthOutputBias(out_conv, max_depth);
     }
 
     /**
@@ -203,7 +206,7 @@ struct IntrinsicsConditionedUNetImpl : torch::nn::Module {
     torch::Tensor forward(torch::Tensor x, torch::Tensor camera_intrinsics) {
         // Normalize camera intrinsics for better conditioning
         // Divide focal lengths by image width/height for scale invariance
-        auto normalized_intrinsics = normalizeCameraIntrinsics(camera_intrinsics, x.size(3), x.size(2));
+        auto normalized_intrinsics = normalizeIntrinsics(camera_intrinsics, x.size(3), x.size(2));
 
         // Encoder with skip connections
         auto skip1 = enc1(x, normalized_intrinsics);
@@ -238,34 +241,6 @@ struct IntrinsicsConditionedUNetImpl : torch::nn::Module {
         return total;
     }
 
-private:
-    /**
-     * @brief Normalize camera intrinsics for better conditioning
-     *
-     * Normalizes focal lengths by image dimensions to make them scale-invariant
-     *
-     * @param intrinsics Camera intrinsics (B, 4) - [fx, fy, cx, cy]
-     * @param width Image width
-     * @param height Image height
-     * @return Normalized intrinsics (B, 4)
-     */
-    torch::Tensor normalizeCameraIntrinsics(torch::Tensor intrinsics, int width, int height) {
-        auto normalized = intrinsics.clone();
-
-        // Normalize focal lengths by image dimensions
-        normalized.index_put_({torch::indexing::Slice(), 0},
-            intrinsics.index({torch::indexing::Slice(), 0}) / width);   // fx / width
-        normalized.index_put_({torch::indexing::Slice(), 1},
-            intrinsics.index({torch::indexing::Slice(), 1}) / height);  // fy / height
-
-        // Normalize principal point to [-1, 1]
-        normalized.index_put_({torch::indexing::Slice(), 2},
-            (intrinsics.index({torch::indexing::Slice(), 2}) / width) * 2.0f - 1.0f);   // cx
-        normalized.index_put_({torch::indexing::Slice(), 3},
-            (intrinsics.index({torch::indexing::Slice(), 3}) / height) * 2.0f - 1.0f);  // cy
-
-        return normalized;
-    }
 };
 TORCH_MODULE(IntrinsicsConditionedUNet);
 
@@ -334,10 +309,11 @@ struct IntrinsicsAttentionUNetImpl : torch::nn::Module {
         out_conv = register_module("out_conv", torch::nn::Conv2d(
             torch::nn::Conv2dOptions(init_features, 1, 1)
         ));
+        initDepthOutputBias(out_conv, max_depth);
     }
 
     torch::Tensor forward(torch::Tensor x, torch::Tensor camera_intrinsics) {
-        auto normalized_intrinsics = normalizeCameraIntrinsics(camera_intrinsics, x.size(3), x.size(2));
+        auto normalized_intrinsics = normalizeIntrinsics(camera_intrinsics, x.size(3), x.size(2));
 
         // Encoder
         auto skip1 = enc1(x, normalized_intrinsics);
@@ -368,19 +344,6 @@ struct IntrinsicsAttentionUNetImpl : torch::nn::Module {
         return x;
     }
 
-private:
-    torch::Tensor normalizeCameraIntrinsics(torch::Tensor intrinsics, int width, int height) {
-        auto normalized = intrinsics.clone();
-        normalized.index_put_({torch::indexing::Slice(), 0},
-            intrinsics.index({torch::indexing::Slice(), 0}) / width);
-        normalized.index_put_({torch::indexing::Slice(), 1},
-            intrinsics.index({torch::indexing::Slice(), 1}) / height);
-        normalized.index_put_({torch::indexing::Slice(), 2},
-            (intrinsics.index({torch::indexing::Slice(), 2}) / width) * 2.0f - 1.0f);
-        normalized.index_put_({torch::indexing::Slice(), 3},
-            (intrinsics.index({torch::indexing::Slice(), 3}) / height) * 2.0f - 1.0f);
-        return normalized;
-    }
 };
 TORCH_MODULE(IntrinsicsAttentionUNet);
 

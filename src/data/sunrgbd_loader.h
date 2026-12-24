@@ -39,8 +39,6 @@ struct AugmentationConfig {
     bool enable_color_jitter = true;
     float brightness_delta = 0.2f;
     float contrast_delta = 0.2f;
-    float saturation_delta = 0.2f;
-    float hue_delta = 0.1f;
 
     int random_seed = 42;
 };
@@ -121,11 +119,19 @@ public:
     void setTargetDimensions(int height, int width);
 
     /**
+     * @brief Toggle computation of per-pixel ray directions on the CPU.
+     *
+     * A trainer that computes the rays on the GPU from the intrinsics can
+     * disable this to save loading time.
+     */
+    void setComputeRays(bool enabled) { compute_rays_ = enabled; }
+
+    /**
      * @brief Toggle SUN RGB-D depth decoding.
      *
-     * SUN RGB-D stores depth PNGs bit-rotated: metres = ((v >> 3) | (v << 13)) / 1000.
-     * true (default) decodes correctly; false reproduces the old behaviour (v / 1000),
-     * which over-reports depth by ~8x. Kept only for A/B comparison.
+     * SUN RGB-D stores 16-bit depth PNGs bit-rotated:
+     * metres = ((v >> 3) | (v << 13)) / 1000. true (default) applies this
+     * decoding; false reads plain millimetres (v / 1000) for other datasets.
      */
     void setSunDepthDecoding(bool enabled) { decode_sun_depth_ = enabled; }
 
@@ -152,7 +158,6 @@ private:
         std::string intrinsic_path;
         std::string extrinsic_path;
         std::string scene_path;
-        std::string ray_path;           // Precomputed rays (if available)
     };
 
     std::string data_dir_;
@@ -170,6 +175,7 @@ private:
 
     std::mt19937 rng_;
     bool decode_sun_depth_ = true;
+    bool compute_rays_ = true;
 
     /**
      * @brief Load manifest and build sample paths
@@ -211,10 +217,6 @@ private:
      */
     std::string loadSceneType(const std::string& path);
 
-    /**
-     * @brief Load precomputed ray directions from file
-     */
-    torch::Tensor loadRayDirections(const std::string& path);
 
     /**
      * @brief Apply data augmentation to a sample

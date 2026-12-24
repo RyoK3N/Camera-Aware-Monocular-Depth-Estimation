@@ -144,7 +144,7 @@ target_link_libraries(preprocess_rays
     ${OpenCV_LIBS}
 )
 
-# Training executable (Week 3)
+# Training executable
 option(BUILD_TRAINING "Build training executable" ON)
 if(BUILD_TRAINING)
     add_executable(train
@@ -167,8 +167,8 @@ if(BUILD_TRAINING)
     message(STATUS "Building training executable")
 endif()
 
-# Evaluation executable (Week 4)
-option(BUILD_EVALUATION "Build evaluation executable" OFF)
+# Evaluation executable
+option(BUILD_EVALUATION "Build evaluation executable" ON)
 if(BUILD_EVALUATION)
     add_executable(evaluate
         src/evaluation/evaluate_main.cpp
@@ -178,6 +178,7 @@ if(BUILD_EVALUATION)
         data_loader_lib
         Eigen3::Eigen
         ${OpenCV_LIBS}
+        nlohmann_json::nlohmann_json
         ${YAML_CPP_TARGET}
         cxxopts::cxxopts
     )
@@ -186,7 +187,7 @@ if(BUILD_EVALUATION)
     message(STATUS "Building evaluation executable")
 endif()
 
-# Benchmark trainer/evaluator: every model family, CPU / CUDA / MPS
+# Command-line trainer/evaluator for controlled comparisons
 add_executable(bench
     src/training/bench_main.cpp
 )
@@ -216,7 +217,7 @@ if(BUILD_TESTS)
     )
     set_property(TARGET test_dataloader PROPERTY CXX_STANDARD 17)
 
-    # Model tests (Week 2)
+    # Layer, model and loss tests
     add_executable(test_models
         tests/test_models.cpp
     )
@@ -239,7 +240,14 @@ if(BUILD_TESTS)
 endif()
 
 # Installation
-install(TARGETS validate_sunrgbd preprocess_rays train bench
+set(INSTALL_TARGETS validate_sunrgbd preprocess_rays bench)
+if(BUILD_TRAINING)
+    list(APPEND INSTALL_TARGETS train)
+endif()
+if(BUILD_EVALUATION)
+    list(APPEND INSTALL_TARGETS evaluate)
+endif()
+install(TARGETS ${INSTALL_TARGETS}
     RUNTIME DESTINATION bin
 )
 

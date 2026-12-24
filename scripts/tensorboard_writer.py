@@ -4,6 +4,7 @@ TensorBoard Writer Service for C++ Integration
 Provides proper TensorBoard event file writing with full feature support
 """
 
+import os
 import sys
 import json
 import numpy as np
@@ -115,6 +116,11 @@ class TensorBoardWriterService:
 
             self.writer.add_image(tag, img_tensor, step)
             self.writer.flush()
+
+            # The C++ logger hands images over as temp_<tag>_<step>.png files.
+            # The image is now in the event file, so the temporary file can go.
+            if os.path.basename(img_path).startswith("temp_"):
+                os.remove(img_path)
         except Exception as e:
             print(f"[TensorBoard Writer] Error adding image: {e}", flush=True)
 
