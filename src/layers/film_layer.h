@@ -29,6 +29,10 @@ struct FiLMLayerImpl : torch::nn::Module {
 
     int feature_channels_;
 
+    /// With `record` set, gamma and beta of the last forward pass are kept for visualisation
+    bool record = false;
+    torch::Tensor last_gamma, last_beta;
+
     /**
      * @param camera_dim Dimension of the camera vector
      * @param feature_channels Number of feature channels to modulate
@@ -61,6 +65,10 @@ struct FiLMLayerImpl : torch::nn::Module {
      */
     torch::Tensor forward(torch::Tensor features, torch::Tensor camera_params) {
         auto [gamma, beta] = get_modulation_params(camera_params);
+        if (record) {
+            last_gamma = gamma.detach();
+            last_beta = beta.detach();
+        }
         return gamma.unsqueeze(-1).unsqueeze(-1) * features + beta.unsqueeze(-1).unsqueeze(-1);
     }
 };

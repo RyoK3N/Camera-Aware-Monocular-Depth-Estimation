@@ -9,38 +9,65 @@ namespace camera_aware_depth {
 /**
  * @brief Perspective Correction Layer (PCL)
  *
- * A residual block that corrects a feature map with the viewing ray of every
- * feature cell:
+ * A per-pixel affine correction of a feature map whose coefficients are a
+ * function of the viewing ray of every feature cell only:
  *
- *   R  = unit rays at the resolution of F                  (B, 3, h, w)
- *   F' = F + W2 * ReLU(BN(W1 * [F, R]))
+ *   R            = unit rays at the resolution of F                (B, 3, h, w)
+ *   h            = ReLU(W2 ReLU(W1 R))                             1x1 convolutions
+ *   gamma, beta  = Wg h, Wb h                                      (B, C, h, w)
+ *   F'           = F + gamma * F + beta
  *
- * W1 is a 3x3 convolution over the concatenation of features and rays, W2 is a
- * 1x1 convolution initialised to zero, so the layer is the identity at
- * initialisation and learns the correction during training.
+ * Wg and Wb are initialised to zero, so the layer is the identity at
+ * initialisation.
  *
- * Feeding per-pixel camera maps to the decoder at every scale follows
- * CAM-Convs (Facil et al., CVPR 2019); concatenating coordinate channels
- * follows CoordConv (Liu et al., NeurIPS 2018); the residual form follows
- * He et al. (CVPR 2016).
+ * Why this form. Depth along the optical axis and distance along the ray
+ * differ by the factor r_z of the ray, and the size at which an object appears
+ * depends on where in the image it is seen. Both are corrections that depend
+ * on the ray of the pixel and act on the features as a scale and a shift. FiLM
+ * (Perez et al., AAAI 2018) applies one scale and shift per image from the
+ * intrinsics; this layer applies one per pixel from the ray, in the way
+ * spatially-adaptive normalisation modulates features with a per-pixel map
+ * (Park et al., CVPR 2019). Feeding per-pixel camera maps to the decoder at
+ * every scale follows CAM-Convs (Facil et al., CVPR 2019).
+ *
+ * The convolutions are 1x1 and there is no normalisation layer, so the
+ * correction of a cell depends only on its own ray and features and not on
+ * the other images of the batch. Without the rays the layer cannot produce a
+ * correction that varies over the image: an ablation that removes it therefore
+ * measures the effect of the rays and not of additional convolutions on the
+ * features.
  *
  * The layer never resamples the feature map, so features stay aligned with the
  * skip connections and with the output pixels.
  */
 struct PerspectiveCorrectionLayerImpl : torch::nn::Module {
-    torch::nn::Conv2d conv1{nullptr};
-    torch::nn::BatchNorm2d bn{nullptr};
-    torch::nn::Conv2d conv2{nullptr};
+    torch::nn::Conv2d ray1{nullptr};
+    torch::nn::Conv2d ray2{nullptr};
+    torch::nn::Conv2d to_gamma{nullptr};
+    torch::nn::Conv2d to_beta{nullptr};
 
-    explicit PerspectiveCorrectionLayerImpl(int feature_channels) {
-        conv1 = register_module("conv1", torch::nn::Conv2d(
-            torch::nn::Conv2dOptions(feature_channels + 3, feature_channels, 3).padding(1).bias(false)));
-        bn = register_module("bn", torch::nn::BatchNorm2d(feature_channels));
-        conv2 = register_module("conv2", torch::nn::Conv2d(
-            torch::nn::Conv2dOptions(feature_channels, feature_channels, 1)));
+    /// With `record` set, the correction of the last forward pass is kept for visualisation
+    bool record = false;
+    torch::Tensor last_correction, last_input, last_gamma;
 
-        torch::nn::init::zeros_(conv2->weight);
-        torch::nn::init::zeros_(conv2->bias);
+    explicit PerspectiveCorrectionLayerImpl(int feature_channels, int hidden = 64) {
+        ray1 = register_module("ray1", torch::nn::Conv2d(torch::nn::Conv2dOptions(3, hidden, 1)));
+        ray2 = register_module("ray2", torch::nn::Conv2d(torch::nn::Conv2dOptions(hidden, hidden, 1)));
+        to_gamma = register_module("to_gamma", torch::nn::Conv2d(
+            torch::nn::Conv2dOptions(hidden, feature_channels, 1)));
+        to_beta = register_module("to_beta", torch::nn::Conv2d(
+            torch::nn::Conv2dOptions(hidden, feature_channels, 1)));
+
+        torch::nn::init::zeros_(to_gamma->weight);
+        torch::nn::init::zeros_(to_gamma->bias);
+        torch::nn::init::zeros_(to_beta->weight);
+        torch::nn::init::zeros_(to_beta->bias);
+    }
+
+    /// gamma and beta, each (B, C, h, w), for a ray map (B, 3, h, w)
+    std::pair<torch::Tensor, torch::Tensor> modulation(torch::Tensor rays) {
+        auto h = torch::relu(ray2(torch::relu(ray1(rays))));
+        return std::make_pair(to_gamma(h), to_beta(h));
     }
 
     /**
@@ -49,10 +76,14 @@ struct PerspectiveCorrectionLayerImpl : torch::nn::Module {
      * @return Corrected features (B, C, h, w)
      */
     torch::Tensor forward(torch::Tensor features, torch::Tensor ray_directions) {
-        auto rays = raysForFeatures(ray_directions, features);
-        auto r = conv1(torch::cat({features, rays}, 1));
-        r = torch::relu(bn(r));
-        return features + conv2(r);
+        auto [gamma, beta] = modulation(raysForFeatures(ray_directions, features));
+        auto correction = gamma * features + beta;
+        if (record) {
+            last_correction = correction.detach();
+            last_input = features.detach();
+            last_gamma = gamma.detach();
+        }
+        return features + correction;
     }
 };
 TORCH_MODULE(PerspectiveCorrectionLayer);

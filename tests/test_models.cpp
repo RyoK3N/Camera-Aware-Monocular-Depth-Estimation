@@ -129,10 +129,42 @@ TestResult testCBAM() {
             return result;
         }
 
-        // Check that attention is applied
-        auto diff = torch::abs(output - input).mean().item<float>();
-        if (diff < 1e-6) {
-            result.message = "No attention applied";
+        // Identity at initialisation: both gates are exactly 1
+        if (torch::abs(output - input).max().item<float>() > 1e-6) {
+            result.message = "CBAM is not the identity at initialisation";
+            return result;
+        }
+
+        // Gradients reach the layers that produce the gates
+        cbam->zero_grad();
+        (cbam(input) * torch::randn_like(input)).sum().backward();
+        float g_fc = cbam->channel_attention->fc2->weight.grad().abs().sum().item<float>();
+        float g_conv = cbam->spatial_attention->conv->weight.grad().abs().sum().item<float>();
+        if (g_fc <= 0.0f || g_conv <= 0.0f) {
+            result.message = "No gradient at the gate layers";
+            return result;
+        }
+
+        // After a parameter update the gates move, stay in (0, 2), and can exceed 1
+        {
+            torch::NoGradGuard ng;
+            torch::nn::init::normal_(cbam->channel_attention->fc2->weight, 0.0, 0.1);
+            torch::nn::init::normal_(cbam->spatial_attention->conv->weight, 0.0, 0.05);
+        }
+        auto [gc, gs] = cbam->getAttentionMaps(input);
+        if (gc.min().item<float>() <= 0.0f || gc.max().item<float>() >= 2.0f ||
+            gs.min().item<float>() <= 0.0f || gs.max().item<float>() >= 2.0f ||
+            gs.max().item<float>() <= 1.0f || gs.min().item<float>() >= 1.0f) {
+            result.message = "Gates outside (0, 2) or unable to amplify and attenuate";
+            return result;
+        }
+
+        // Recorded gates equal the gates returned by getAttentionMaps
+        cbam->record = true;
+        cbam(input);
+        if (torch::abs(cbam->last_spatial_gate - gs).max().item<float>() > 1e-6 ||
+            torch::abs(cbam->last_channel_gate - gc).max().item<float>() > 1e-6) {
+            result.message = "Recorded gates differ from the applied gates";
             return result;
         }
 
@@ -158,7 +190,9 @@ TestResult testCBAM() {
  * @brief Test Perspective Correction Layer
  *
  * Identity at initialisation, shape preserved with rays at a higher
- * resolution, and a ray-dependent output once the last convolution is non-zero.
+ * resolution, a ray-dependent output once the output layers are non-zero, a
+ * correction that is constant over the image without rays, and no dependence
+ * on the other images of the batch.
  */
 TestResult testPCL() {
     Timer timer;
@@ -166,7 +200,6 @@ TestResult testPCL() {
 
     try {
         auto pcl = PerspectiveCorrectionLayer(64);
-        pcl->eval();
 
         auto features = torch::randn({2, 64, 16, 16});
         auto K = torch::tensor({{{60.0f, 0.0f, 31.5f}, {0.0f, 60.0f, 31.5f}, {0.0f, 0.0f, 1.0f}}}).repeat({2, 1, 1});
@@ -182,7 +215,18 @@ TestResult testPCL() {
             return result;
         }
 
-        torch::nn::init::normal_(pcl->conv2->weight, 0.0, 0.1);
+        // Gradients reach the output layers although they start at zero
+        pcl->zero_grad();
+        (pcl(features, rays) * torch::randn_like(features)).sum().backward();
+        if (pcl->to_gamma->weight.grad().abs().sum().item<float>() <= 0.0f ||
+            pcl->to_beta->weight.grad().abs().sum().item<float>() <= 0.0f) {
+            result.message = "No gradient at the output layers";
+            return result;
+        }
+
+        torch::NoGradGuard ng;
+        torch::nn::init::normal_(pcl->to_gamma->weight, 0.0, 0.1);
+        torch::nn::init::normal_(pcl->to_beta->weight, 0.0, 0.1);
         auto K2 = K.clone();
         K2.index_put_({torch::indexing::Slice(), 0, 0}, 120.0f);
         K2.index_put_({torch::indexing::Slice(), 1, 1}, 120.0f);
@@ -193,8 +237,32 @@ TestResult testPCL() {
             return result;
         }
 
+        // The modulation of a cell is a function of its ray: it varies over the
+        // image with the real rays and is constant when every ray is the optical axis
+        auto [gamma, beta] = pcl->modulation(raysForFeatures(rays, features));
+        if (gamma.std(std::vector<int64_t>{2, 3}).max().item<float>() < 1e-6f) {
+            result.message = "Modulation does not vary over the image";
+            return result;
+        }
+        auto axis = torch::zeros({2, 3, 16, 16});
+        axis.select(1, 2).fill_(1.0);
+        auto [gamma0, beta0] = pcl->modulation(axis);
+        if (gamma0.std(std::vector<int64_t>{2, 3}).max().item<float>() > 1e-6f ||
+            beta0.std(std::vector<int64_t>{2, 3}).max().item<float>() > 1e-6f) {
+            result.message = "Modulation varies over the image without rays";
+            return result;
+        }
+
+        // One image alone gives the same result as inside the batch, in training mode
+        pcl->train();
+        auto single = pcl(features.slice(0, 0, 1), rays.slice(0, 0, 1));
+        if ((single - out_a.slice(0, 0, 1)).abs().max().item<float>() > 1e-5f) {
+            result.message = "Output depends on the other images of the batch";
+            return result;
+        }
+
         result.passed = true;
-        result.message = "identity at init, ray dependent";
+        result.message = "identity at init, ray dependent, batch independent";
 
     } catch (const std::exception& e) {
         result.message = std::string("Exception: ") + e.what();
