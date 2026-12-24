@@ -187,6 +187,25 @@ if(BUILD_EVALUATION)
     message(STATUS "Building evaluation executable")
 endif()
 
+# Inference on image files and visualisation of the camera components
+foreach(tool_target infer visualize)
+    if(tool_target STREQUAL "infer")
+        add_executable(infer src/inference/infer_main.cpp)
+    else()
+        add_executable(visualize src/visualization/visualize_main.cpp)
+    endif()
+    target_link_libraries(${tool_target}
+        ${TORCH_LIBRARIES}
+        data_loader_lib
+        Eigen3::Eigen
+        ${OpenCV_LIBS}
+        nlohmann_json::nlohmann_json
+        ${YAML_CPP_TARGET}
+        cxxopts::cxxopts
+    )
+    set_property(TARGET ${tool_target} PROPERTY CXX_STANDARD 17)
+endforeach()
+
 # Command-line trainer/evaluator for controlled comparisons
 add_executable(bench
     src/training/bench_main.cpp
@@ -228,6 +247,20 @@ if(BUILD_TESTS)
     set_property(TARGET test_models PROPERTY CXX_STANDARD 17)
 
     # TensorBoard logger round trip (C++ -> pipe -> Python writer -> event file)
+    add_executable(test_visualization
+        tests/test_visualization.cpp
+    )
+    target_link_libraries(test_visualization
+        ${TORCH_LIBRARIES}
+        data_loader_lib
+        Eigen3::Eigen
+        ${OpenCV_LIBS}
+        nlohmann_json::nlohmann_json
+        ${YAML_CPP_TARGET}
+        cxxopts::cxxopts
+    )
+    set_property(TARGET test_visualization PROPERTY CXX_STANDARD 17)
+
     add_executable(test_tensorboard_logger
         tests/test_tensorboard_logger.cpp
     )

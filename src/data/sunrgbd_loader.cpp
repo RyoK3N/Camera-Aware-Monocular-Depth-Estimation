@@ -432,14 +432,7 @@ void SunRGBDLoader::resizeSample(SunRGBDSample& sample) {
 
     // RGB: bilinear with an anti-aliasing filter. The images are reduced by a
     // factor of about two, and plain bilinear sampling would alias fine texture.
-    sample.rgb = torch::clamp(torch::nn::functional::interpolate(
-        sample.rgb.unsqueeze(0),
-        torch::nn::functional::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{target_height_, target_width_})
-            .mode(torch::kBilinear)
-            .align_corners(false)
-            .antialias(true)
-    ).squeeze(0), 0.0f, 1.0f);
+    sample.rgb = resizeImageAntialiased(sample.rgb, target_height_, target_width_);
 
     // Depth: nearest neighbour through the pixel centres, so that no depth is
     // invented across object boundaries or sensor holes and the depth map stays
@@ -448,17 +441,9 @@ void SunRGBDLoader::resizeSample(SunRGBDSample& sample) {
     // depth map by up to one source pixel against the image.)
     sample.depth = resizeNearestCentre(sample.depth, target_height_, target_width_);
 
-    // Update intrinsics for the new dimensions. Pixel centres have integer
-    // coordinates, so a resize maps u to (u + 0.5) * s - 0.5.
-    float scale_x = static_cast<float>(target_width_) / current_w;
-    float scale_y = static_cast<float>(target_height_) / current_h;
-
-    auto K = sample.intrinsics.clone();
-    K[0][0] = K[0][0].item<float>() * scale_x; // fx
-    K[1][1] = K[1][1].item<float>() * scale_y; // fy
-    K[0][2] = (K[0][2].item<float>() + 0.5f) * scale_x - 0.5f; // cx
-    K[1][2] = (K[1][2].item<float>() + 0.5f) * scale_y - 0.5f; // cy
-    sample.intrinsics = K;
+    // Intrinsics for the new dimensions (pixel-centre convention)
+    sample.intrinsics = resizeIntrinsics(sample.intrinsics, current_h, current_w,
+                                         target_height_, target_width_);
 }
 
 torch::Tensor SunRGBDLoader::matToTensor(const cv::Mat& mat) {

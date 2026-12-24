@@ -354,6 +354,7 @@ struct EvalOptions {
     int batch = 16;
     size_t max_images = 0;  // 0 = all (otherwise an evenly strided subset)
     std::string dump_dir;   // if set, write a few qualitative panels there
+    std::string per_image_csv;  // if set, write the metrics of every image there
     CombinedDepthLoss* loss_fn = nullptr;  // if set, also average the training loss
 };
 
@@ -450,6 +451,13 @@ inline EvalResult evaluateModel(DepthModel& model, LoaderPool& pool, torch::Devi
     Prefetcher pf(pool, makeBatches(order, opt.batch, false));
     Batch b;
     int dumped = 0, batch_i = 0;
+    size_t image_i = 0;
+    std::ofstream per_image;
+    if (!opt.per_image_csv.empty()) {
+        per_image.open(opt.per_image_csv);
+        per_image << "index,sensor,abs_rel,sq_rel,rmse,rmse_log,log10,d1,d2,d3,silog,"
+                     "abs_rel_medscaled,d1_medscaled,scale_err_log,mean_pred,mean_gt\n";
+    }
     while (pf.next(b)) {
         applyZoom(b, opt.zoom);
         auto rgb = b.rgb.to(device);
@@ -473,9 +481,17 @@ inline EvalResult evaluateModel(DepthModel& model, LoaderPool& pool, torch::Devi
         auto pred = pred_dev.to(torch::kCPU);
         for (int i = 0; i < pred.size(0); ++i) {
             MetricSum one;
+            const size_t index = order[image_i++];
             if (!imageMetrics(pred[i], b.depth[i], min_d, max_d, one)) continue;
             res.by_group["all"].add(one);
             res.by_group[b.sensors[i]].add(one);
+            if (per_image.is_open()) {
+                per_image << index << ',' << b.sensors[i] << ',' << one.abs_rel << ',' << one.sq_rel << ','
+                          << one.rmse << ',' << one.rmse_log << ',' << one.log10 << ',' << one.d1 << ','
+                          << one.d2 << ',' << one.d3 << ',' << one.silog << ',' << one.abs_rel_ms << ','
+                          << one.d1_ms << ',' << one.scale_err_log << ',' << one.mean_pred << ','
+                          << one.mean_gt << '\n';
+            }
         }
         if (!opt.dump_dir.empty() && dumped < 12 && batch_i % 5 == 0) {
             fs::create_directories(opt.dump_dir);

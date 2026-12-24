@@ -55,6 +55,40 @@ inline torch::Tensor resizeNearestCentre(const torch::Tensor& t, int64_t H, int6
     return t.index_select(-2, index(H, h)).index_select(-1, index(W, w));
 }
 
+/**
+ * @brief Bilinear, anti-aliased resize of an image (3, h, w) in [0, 1] to (3, H, W).
+ *
+ * The anti-aliasing filter matters when the image is reduced: plain bilinear
+ * sampling aliases fine texture.
+ */
+inline torch::Tensor resizeImageAntialiased(const torch::Tensor& rgb, int64_t H, int64_t W) {
+    if (rgb.size(1) == H && rgb.size(2) == W) return rgb;
+    return torch::clamp(torch::nn::functional::interpolate(
+        rgb.unsqueeze(0),
+        torch::nn::functional::InterpolateFuncOptions()
+            .size(std::vector<int64_t>{H, W})
+            .mode(torch::kBilinear)
+            .align_corners(false)
+            .antialias(true)
+    ).squeeze(0), 0.0f, 1.0f);
+}
+
+/**
+ * @brief Intrinsics (3, 3) of an image resized from (h, w) to (H, W).
+ *
+ * Pixel centres have integer coordinates, so a resize by s maps u to
+ * (u + 0.5) s - 0.5; the focal length is multiplied by s.
+ */
+inline torch::Tensor resizeIntrinsics(const torch::Tensor& K, int64_t h, int64_t w, int64_t H, int64_t W) {
+    const float sx = static_cast<float>(W) / w, sy = static_cast<float>(H) / h;
+    auto out = K.clone();
+    out[0][0] = K[0][0].item<float>() * sx;
+    out[1][1] = K[1][1].item<float>() * sy;
+    out[0][2] = (K[0][2].item<float>() + 0.5f) * sx - 0.5f;
+    out[1][2] = (K[1][2].item<float>() + 0.5f) * sy - 0.5f;
+    return out;
+}
+
 /// Unit ray directions (B,3,H,W) for intrinsics K (B,3,3): r = K^-1 [u v 1]^T / ||.||
 inline torch::Tensor raysFromIntrinsics(const torch::Tensor& K, int H, int W) {
     using torch::indexing::Slice;
